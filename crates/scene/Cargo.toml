@@ -1,0 +1,11 @@
+[package]
+name = "scene"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+osi-client = { path = "../osi-client" }
+tracing = { workspace = true }

@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 osi-client = { path = "../osi-client" }
+scene = { path = "../scene" }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
