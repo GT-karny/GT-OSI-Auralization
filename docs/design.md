@@ -68,14 +68,14 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` と `HostVehicleDa
 
 | クレート | 役割 | 状態 |
 |---|---|---|
-| `osi-client` | gRPC クライアント、OSI protoバインディング、ストリーム受信 | Phase 0 スケルトン済 |
+| `osi-client` | gRPC クライアント＆サーバースタブ、OSI protoバインディング、ストリーム受信 | Phase 1 完了（統合テスト付き） |
 | `scene` | OSI → 正規化 `HostState` / `WorldState`、補間、時刻同期 | 未着手 |
 | `dsp-core` | 汎用 DSP プリミティブ（オシレータ、IIR/FIR、FFT畳込み、ノイズ） | 未着手 |
 | `powertrain` | ICE/EV 音源モデル、`PowertrainConfig`、点火パルス合成 | 未着手 |
 | `cabin` | キャビン伝達関数、FDN残響、構造伝搬ミックス | 未着手 |
 | `spatializer` | `trait Spatializer` ＋ バイノーラル (HRTF) / VBAP 実装 | 未着手 |
 | `audio-engine` | cpal 駆動、RTスレッド、パラメータ補間、音源オーケストレーション | 未着手 |
-| `app` | main バイナリ、CLI、（後期）egui GUI | 未着手 |
+| `app` | main バイナリ (`osi-acoustic`)、CLI、（後期）egui GUI | Phase 1 スケルトン |
 
 ### 3.3 スレッディングモデル
 
@@ -283,7 +283,7 @@ service HostVehicleDataService {
 | # | フェーズ | 目的 / 成果物 |
 |---|---|---|
 | **0** | 足回り | ✅ Cargo ワークスペース、OSI vendoring、tonic-build 疎通、`cargo check` 緑 |
-| **1** | OSI 受信 | 両 gRPC ストリームに tokio で並行接続、初回 100 フレームを `tracing` ダンプ |
+| **1** | OSI 受信 | ✅ `app` バイナリ (`osi-acoustic`) で両 gRPC ストリームに並行接続、先頭 N フレームを `tracing` ダンプ、`cargo test -p osi-client` 用のインプロセスモックサーバー統合テスト付き |
 | **2** | Scene 正規化 | `HostState { rpm, gear, throttle, brake, speed, accel, wheel_rates[4] }`、補間、時刻同期 |
 | **3** | cpal 疎通 | 48 kHz / buf=256 で 440 Hz サイン再生、xrun 検出ログ |
 | **4** | 点火パルス合成 | I4 プリセットで idle〜レッドゾーンまで RPM スイープ、パラメータ直指定 |
@@ -323,6 +323,7 @@ cargo run -p app              # Phase 2 以降
 
 **完了**
 - Phase 0（2026-04-12）: Rust 1.94.1 (MSVC) 導入、OSI v3.7.0 vendoring、`osi-client` crate で tonic-build + protoc-bin-vendored による proto 生成疎通、`cargo check` 緑
+- Phase 1（2026-04-12）: `app` crate 追加、`osi-acoustic` バイナリで両 gRPC ストリームを tokio で並行購読、`tracing` でフレーム要約ダンプ。`osi-client` 側は `build_server(true)` 化して tonic 生成サーバートレイトを公開、インプロセスモックサーバーを用いた統合テスト（`tests/stream_smoke.rs`）で 100 フレームのラウンドトリップを検証
 
 **次**
-- Phase 1: gRPC 両ストリーム並行購読の実装
+- Phase 2: `scene` crate — OSI → `HostState` 正規化、補間、時刻同期

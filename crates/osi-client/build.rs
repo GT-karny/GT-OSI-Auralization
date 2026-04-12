@@ -19,9 +19,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo:rerun-if-changed={}", osi_include.display());
 
+    // Both client and server are generated. The server code is used by
+    // integration tests (in-process mock server) and is harmless in release
+    // binaries since it is dead-code-eliminated when unused.
     tonic_build::configure()
         .build_client(true)
-        .build_server(false)
+        .build_server(true)
         .compile_well_known_types(false)
         .compile_protos(
             &service_protos,

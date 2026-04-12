@@ -11,7 +11,7 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` / `HostVehicleData
 ## ステータス
 
 - [x] Phase 0 — 足回り（Cargoワークスペース、OSI vendoring、tonic-build疎通）
-- [ ] Phase 1 — OSI gRPCストリーム受信
+- [x] Phase 1 — OSI gRPCストリーム受信（`app` クライアント + 統合テスト）
 - [ ] Phase 2 〜
 
 ## 開発環境

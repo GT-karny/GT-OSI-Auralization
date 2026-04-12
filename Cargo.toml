@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/osi-client",
+    "crates/app",
 ]
 
 [workspace.package]
@@ -16,8 +17,9 @@ tonic-build = "0.12"
 prost = "0.13"
 prost-types = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["net"] }
 tracing = "0.1"
+clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 thiserror = "1"
