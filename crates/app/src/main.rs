@@ -1,19 +1,26 @@
-//! Phase 2 client binary for the OSI Acoustic Scene Simulator.
+//! Phase 6 client binary for the OSI Acoustic Scene Simulator.
 //!
 //! Connects to `GroundTruthService.StreamGroundTruth` and
 //! `HostVehicleDataService.StreamHostVehicleData` concurrently, drives a
-//! single [`scene::SceneState`] from whichever stream yields next, and logs
-//! the merged ego [`scene::HostState`] on every update.
+//! [`scene::SceneState`] from whichever stream yields next, and — in
+//! audio mode — feeds the merged `HostState.powertrain.rpm` into an
+//! [`audio_engine::AudioEngine`]-hosted [`powertrain::IceAdditiveSynth`]
+//! through a lock-free `Arc<AtomicU32>` slot (f32 bitcast).
 //!
 //! Usage:
 //! ```text
-//! cargo run -p app -- --endpoint http://127.0.0.1:50051 --max-frames 100
-//! RUST_LOG=info,osi.scene=debug cargo run -p app
+//! cargo run -p app -- --endpoint http://127.0.0.1:50051
+//! cargo run -p app -- --no-audio --max-frames 100   # headless dump
 //! ```
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
+use audio_engine::AudioEngine;
 use clap::Parser;
-use osi_client::{GroundTruthServiceClient, HostVehicleDataServiceClient};
+use osi_client::{osi3, GroundTruthServiceClient, HostVehicleDataServiceClient};
+use powertrain::{IceAdditiveSynth, IceConfig};
 use scene::SceneState;
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
@@ -21,17 +28,83 @@ use tracing::{info, warn};
 #[derive(Parser, Debug)]
 #[command(
     name = "osi-acoustic",
-    about = "OSI Acoustic Scene Simulator — Phase 2 (scene normalization)"
+    about = "OSI Acoustic Scene Simulator — Phase 6 (OSI-driven engine audio)"
 )]
 struct Args {
     /// gRPC endpoint hosting both GroundTruthService and HostVehicleDataService.
     #[arg(long, default_value = "http://127.0.0.1:50051")]
     endpoint: String,
 
-    /// Stop after this many combined frames (GroundTruth + HostVehicleData) have
-    /// been ingested. 0 means run forever.
-    #[arg(long, default_value_t = 200)]
+    /// Stop after this many combined frames have been ingested.
+    /// `0` means run until Ctrl+C or either stream ends.
+    #[arg(long, default_value_t = 0)]
     max_frames: usize,
+
+    /// Disable audio output entirely (headless diagnostic mode).
+    #[arg(long)]
+    no_audio: bool,
+
+    /// Fallback RPM used before the first HostVehicleData powertrain
+    /// frame arrives, and whenever the scene's powertrain snapshot is
+    /// invalid. Also used as the starting value for the audio thread's
+    /// RPM smoother.
+    #[arg(long, default_value_t = 800.0)]
+    idle_rpm: f32,
+
+    /// Time constant (milliseconds) of the one-pole smoother that
+    /// interpolates between successive RPM targets inside the audio
+    /// callback. Prevents zipper noise at each control-rate update.
+    #[arg(long, default_value_t = 20.0)]
+    smoothing_tau_ms: f32,
+
+    /// Only log every N scene updates (both streams combined) to avoid
+    /// flooding the terminal at 120 Hz OSI rates.
+    #[arg(long, default_value_t = 30)]
+    log_every: usize,
+}
+
+/// Bridge between the control-thread scene loop and the RT audio
+/// callback. Holds the live `AudioEngine` and the lock-free RPM slot
+/// read by the synth closure.
+struct AudioBridge {
+    engine: AudioEngine,
+    rpm: Arc<AtomicU32>,
+}
+
+impl AudioBridge {
+    fn start(idle_rpm: f32, smoothing_tau_ms: f32) -> Result<Self> {
+        let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
+        let rpm_reader = Arc::clone(&rpm_slot);
+
+        let engine = AudioEngine::start(move |cfg| {
+            let sr = cfg.sample_rate as f32;
+            let mut synth = IceAdditiveSynth::new(IceConfig::i4_na(), sr);
+            let mut rpm_smooth = idle_rpm;
+
+            // 1-pole IIR lowpass coefficient derived from the requested
+            // time constant: y += (x - y) * alpha, with alpha chosen so
+            // that y reaches (1 - 1/e) of the target in `tau` seconds.
+            let tau_samples = (smoothing_tau_ms * 0.001 * sr).max(1.0);
+            let alpha = 1.0 - (-1.0 / tau_samples).exp();
+
+            move || {
+                let target = f32::from_bits(rpm_reader.load(Ordering::Relaxed));
+                rpm_smooth += (target - rpm_smooth) * alpha;
+                synth.tick(rpm_smooth)
+            }
+        })
+        .context("failed to start audio engine")?;
+
+        Ok(Self {
+            engine,
+            rpm: rpm_slot,
+        })
+    }
+
+    #[inline]
+    fn set_rpm(&self, rpm: f32) {
+        self.rpm.store(rpm.to_bits(), Ordering::Relaxed);
+    }
 }
 
 #[tokio::main]
@@ -49,18 +122,54 @@ async fn main() -> Result<()> {
     info!(
         endpoint = %args.endpoint,
         max_frames = args.max_frames,
+        no_audio = args.no_audio,
+        idle_rpm = args.idle_rpm,
+        smoothing_tau_ms = args.smoothing_tau_ms,
         "starting osi-acoustic client"
     );
 
-    if let Err(e) = run(&args).await {
+    let audio = if args.no_audio {
+        None
+    } else {
+        match AudioBridge::start(args.idle_rpm, args.smoothing_tau_ms) {
+            Ok(bridge) => {
+                let r = bridge.engine.resolved();
+                info!(
+                    target: "audio",
+                    sample_rate = r.sample_rate,
+                    channels = r.channels,
+                    buffer_frames_requested = r.buffer_frames,
+                    idle_rpm = args.idle_rpm,
+                    "audio engine started"
+                );
+                Some(bridge)
+            }
+            Err(e) => {
+                warn!(target: "audio", error = %e, "audio engine failed to start; continuing headless");
+                None
+            }
+        }
+    };
+
+    if let Err(e) = run(&args, audio.as_ref()).await {
         warn!(error = ?e, "client run exited with error");
+    }
+
+    if let Some(bridge) = &audio {
+        info!(
+            target: "audio",
+            callbacks = bridge.engine.callbacks(),
+            samples_out = bridge.engine.samples_out(),
+            errors = bridge.engine.errors(),
+            "audio shutdown"
+        );
     }
 
     info!("shutdown");
     Ok(())
 }
 
-async fn run(args: &Args) -> Result<()> {
+async fn run(args: &Args, audio: Option<&AudioBridge>) -> Result<()> {
     info!(target: "osi.gt", "connecting");
     let mut gt_client = GroundTruthServiceClient::connect(args.endpoint.clone())
         .await
@@ -88,6 +197,7 @@ async fn run(args: &Args) -> Result<()> {
     let mut gt_count = 0usize;
     let mut hv_count = 0usize;
     let mut total = 0usize;
+    let log_every = args.log_every.max(1);
 
     loop {
         tokio::select! {
@@ -97,7 +207,9 @@ async fn run(args: &Args) -> Result<()> {
                         scene.update_from_ground_truth(&frame);
                         gt_count += 1;
                         total += 1;
-                        log_scene(&scene, "gt", gt_count);
+                        if gt_count % log_every == 1 {
+                            log_scene(&scene, "gt", gt_count);
+                        }
                     }
                     Some(Err(status)) => {
                         warn!(target: "osi.gt", error = %status, "stream error");
@@ -115,7 +227,9 @@ async fn run(args: &Args) -> Result<()> {
                         scene.update_from_host_vehicle(&frame);
                         hv_count += 1;
                         total += 1;
-                        log_scene(&scene, "hv", hv_count);
+                        if hv_count % log_every == 1 {
+                            log_scene(&scene, "hv", hv_count);
+                        }
                     }
                     Some(Err(status)) => {
                         warn!(target: "osi.hv", error = %status, "stream error");
@@ -126,6 +240,16 @@ async fn run(args: &Args) -> Result<()> {
                         break;
                     }
                 }
+            }
+        }
+
+        // Push the latest powertrain RPM to the audio thread. If the
+        // scene's powertrain snapshot has no RPM (proto2 optional
+        // unset) the audio side simply keeps its previous target so
+        // the smoother glides rather than snapping back to idle.
+        if let Some(bridge) = audio {
+            if let Some(rpm) = scene.host().powertrain.rpm {
+                bridge.set_rpm(rpm as f32);
             }
         }
 
@@ -170,4 +294,12 @@ fn log_scene(scene: &SceneState, source: &'static str, frame_idx: usize) {
         pt_valid = p.valid,
         "scene"
     );
+}
+
+// Keep the osi3 type reference used by the binary's integration with
+// the scene crate alive in the compile graph even if tracing macros
+// drop it in release builds.
+#[allow(dead_code)]
+fn _type_anchor() -> Option<osi3::HostVehicleData> {
+    None
 }
