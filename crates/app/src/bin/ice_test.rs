@@ -88,7 +88,8 @@ fn main() -> Result<()> {
                 mode_rpm
             };
             t_sec += inv_sr;
-            synth.tick(rpm) * user_gain
+            let s = synth.tick(rpm) * user_gain;
+            (s, s)
         }
     })?;
 

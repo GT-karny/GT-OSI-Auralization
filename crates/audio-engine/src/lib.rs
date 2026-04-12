@@ -2,7 +2,11 @@
 //!
 //! Opens the default output device via `cpal`, negotiates an f32 stream
 //! near 48 kHz / 256-sample buffers, and dispatches a caller-provided
-//! sample generator on the RT audio thread.
+//! **stereo** sample generator on the RT audio thread. Each invocation
+//! of the generator yields one `(left, right)` pair which the audio
+//! callback deposits in channels 0 and 1 respectively; channel counts
+//! other than 2 are handled by downmixing (mono) or zero-filling the
+//! extras (surround layouts).
 //!
 //! # Real-time discipline
 //!
@@ -86,12 +90,14 @@ impl AudioEngine {
     /// sample-rate-dependent coefficients (e.g. filter poles, oscillator
     /// phase increments) using the real [`ResolvedConfig`]. The returned
     /// closure is then moved into the RT audio callback and invoked once
-    /// per output frame to produce a mono sample, which is broadcast
-    /// across all output channels.
+    /// per output frame to produce a stereo `(left, right)` pair, which
+    /// is placed in channels 0 and 1 of the output buffer. Mono output
+    /// devices receive the downmixed `(l + r) * 0.5`; surround layouts
+    /// beyond stereo get silence in the extra channels.
     pub fn start<F, G>(make_generator: F) -> Result<Self>
     where
         F: FnOnce(ResolvedConfig) -> G,
-        G: FnMut() -> f32 + Send + 'static,
+        G: FnMut() -> (f32, f32) + Send + 'static,
     {
         let host = cpal::default_host();
         let device = host
@@ -176,10 +182,23 @@ impl AudioEngine {
                     // RT-safe hot path: per-frame generator tick, no allocation.
                     let frames = out.len() / channels_usize;
                     for frame_idx in 0..frames {
-                        let s = generator();
+                        let (l, r) = generator();
                         let base = frame_idx * channels_usize;
-                        for ch in 0..channels_usize {
-                            out[base + ch] = s;
+                        match channels_usize {
+                            1 => {
+                                out[base] = (l + r) * 0.5;
+                            }
+                            2 => {
+                                out[base] = l;
+                                out[base + 1] = r;
+                            }
+                            _ => {
+                                out[base] = l;
+                                out[base + 1] = r;
+                                for ch in 2..channels_usize {
+                                    out[base + ch] = 0.0;
+                                }
+                            }
                         }
                     }
                     stats_cb.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -207,7 +226,8 @@ impl AudioEngine {
         })
     }
 
-    /// Convenience helper that streams a constant-frequency sine tone.
+    /// Convenience helper that streams a constant-frequency sine tone
+    /// on both channels.
     ///
     /// `amplitude` is clamped to `[0.0, 1.0]`. A sensible starting value is
     /// around `0.25` (about −12 dBFS).
@@ -215,7 +235,10 @@ impl AudioEngine {
         Self::start(move |cfg| {
             let mut osc = SineOsc::new(freq_hz, cfg.sample_rate);
             let amp = amplitude.clamp(0.0, 1.0);
-            move || osc.tick() * amp
+            move || {
+                let s = osc.tick() * amp;
+                (s, s)
+            }
         })
     }
 

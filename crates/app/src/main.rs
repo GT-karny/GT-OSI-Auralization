@@ -23,6 +23,7 @@ use clap::Parser;
 use osi_client::{osi3, GroundTruthServiceClient, HostVehicleDataServiceClient};
 use powertrain::{IceAdditiveSynth, IceConfig};
 use scene::SceneState;
+use spatializer::{NullSpatializer, SourcePosition, Spatializer, SyntheticBinauralHrtf};
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
@@ -48,6 +49,15 @@ struct Args {
     /// Bypass the cabin transfer function (raw engine synth to output).
     #[arg(long)]
     no_cabin: bool,
+
+    /// Bypass binaural spatialization (mono engine duplicated to L/R).
+    #[arg(long)]
+    no_spatial: bool,
+
+    /// Engine source azimuth in degrees (0 = front, positive = right,
+    /// negative = left). Applied as-is to the synthetic HRTF.
+    #[arg(long, default_value_t = 0.0)]
+    engine_azimuth_deg: f32,
 
     /// Fallback RPM used before the first HostVehicleData powertrain
     /// frame arrives, and whenever the scene's powertrain snapshot is
@@ -77,7 +87,13 @@ struct AudioBridge {
 }
 
 impl AudioBridge {
-    fn start(idle_rpm: f32, smoothing_tau_ms: f32, cabin_enabled: bool) -> Result<Self> {
+    fn start(
+        idle_rpm: f32,
+        smoothing_tau_ms: f32,
+        cabin_enabled: bool,
+        spatial_enabled: bool,
+        engine_azimuth_rad: f32,
+    ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
         let rpm_reader = Arc::clone(&rpm_slot);
 
@@ -89,6 +105,19 @@ impl AudioBridge {
             } else {
                 None
             };
+
+            let mut spatial: Box<dyn Spatializer> = if spatial_enabled {
+                let mut h = SyntheticBinauralHrtf::new(sr);
+                h.set_source_position(SourcePosition {
+                    azimuth_rad: engine_azimuth_rad,
+                    elevation_rad: 0.0,
+                    distance_m: 1.0,
+                });
+                Box::new(h)
+            } else {
+                Box::new(NullSpatializer)
+            };
+
             let mut rpm_smooth = idle_rpm;
 
             // 1-pole IIR lowpass coefficient derived from the requested
@@ -101,10 +130,11 @@ impl AudioBridge {
                 let target = f32::from_bits(rpm_reader.load(Ordering::Relaxed));
                 rpm_smooth += (target - rpm_smooth) * alpha;
                 let engine_out = synth.tick(rpm_smooth);
-                match cabin.as_mut() {
+                let mono = match cabin.as_mut() {
                     Some(c) => c.process(engine_out),
                     None => engine_out,
-                }
+                };
+                spatial.process(mono)
             }
         })
         .context("failed to start audio engine")?;
@@ -145,7 +175,14 @@ async fn main() -> Result<()> {
     let audio = if args.no_audio {
         None
     } else {
-        match AudioBridge::start(args.idle_rpm, args.smoothing_tau_ms, !args.no_cabin) {
+        let engine_az_rad = args.engine_azimuth_deg.to_radians();
+        match AudioBridge::start(
+            args.idle_rpm,
+            args.smoothing_tau_ms,
+            !args.no_cabin,
+            !args.no_spatial,
+            engine_az_rad,
+        ) {
             Ok(bridge) => {
                 let r = bridge.engine.resolved();
                 info!(
@@ -155,6 +192,8 @@ async fn main() -> Result<()> {
                     buffer_frames_requested = r.buffer_frames,
                     idle_rpm = args.idle_rpm,
                     cabin = !args.no_cabin,
+                    spatial = !args.no_spatial,
+                    engine_azimuth_deg = args.engine_azimuth_deg,
                     "audio engine started"
                 );
                 Some(bridge)
