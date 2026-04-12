@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use audio_engine::AudioEngine;
+use cabin::{CabinConfig, CabinFilter};
 use clap::Parser;
 use osi_client::{osi3, GroundTruthServiceClient, HostVehicleDataServiceClient};
 use powertrain::{IceAdditiveSynth, IceConfig};
@@ -43,6 +44,10 @@ struct Args {
     /// Disable audio output entirely (headless diagnostic mode).
     #[arg(long)]
     no_audio: bool,
+
+    /// Bypass the cabin transfer function (raw engine synth to output).
+    #[arg(long)]
+    no_cabin: bool,
 
     /// Fallback RPM used before the first HostVehicleData powertrain
     /// frame arrives, and whenever the scene's powertrain snapshot is
@@ -72,13 +77,18 @@ struct AudioBridge {
 }
 
 impl AudioBridge {
-    fn start(idle_rpm: f32, smoothing_tau_ms: f32) -> Result<Self> {
+    fn start(idle_rpm: f32, smoothing_tau_ms: f32, cabin_enabled: bool) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
         let rpm_reader = Arc::clone(&rpm_slot);
 
         let engine = AudioEngine::start(move |cfg| {
             let sr = cfg.sample_rate as f32;
             let mut synth = IceAdditiveSynth::new(IceConfig::i4_na(), sr);
+            let mut cabin: Option<CabinFilter> = if cabin_enabled {
+                Some(CabinFilter::new(CabinConfig::compact_car(), sr))
+            } else {
+                None
+            };
             let mut rpm_smooth = idle_rpm;
 
             // 1-pole IIR lowpass coefficient derived from the requested
@@ -90,7 +100,11 @@ impl AudioBridge {
             move || {
                 let target = f32::from_bits(rpm_reader.load(Ordering::Relaxed));
                 rpm_smooth += (target - rpm_smooth) * alpha;
-                synth.tick(rpm_smooth)
+                let engine_out = synth.tick(rpm_smooth);
+                match cabin.as_mut() {
+                    Some(c) => c.process(engine_out),
+                    None => engine_out,
+                }
             }
         })
         .context("failed to start audio engine")?;
@@ -131,7 +145,7 @@ async fn main() -> Result<()> {
     let audio = if args.no_audio {
         None
     } else {
-        match AudioBridge::start(args.idle_rpm, args.smoothing_tau_ms) {
+        match AudioBridge::start(args.idle_rpm, args.smoothing_tau_ms, !args.no_cabin) {
             Ok(bridge) => {
                 let r = bridge.engine.resolved();
                 info!(
@@ -140,6 +154,7 @@ async fn main() -> Result<()> {
                     channels = r.channels,
                     buffer_frames_requested = r.buffer_frames,
                     idle_rpm = args.idle_rpm,
+                    cabin = !args.no_cabin,
                     "audio engine started"
                 );
                 Some(bridge)

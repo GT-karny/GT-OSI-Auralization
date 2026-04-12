@@ -16,6 +16,7 @@ osi-client = { path = "../osi-client" }
 scene = { path = "../scene" }
 audio-engine = { path = "../audio-engine" }
 powertrain = { path = "../powertrain" }
+cabin = { path = "../cabin" }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
