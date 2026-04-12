@@ -15,7 +15,8 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` / `HostVehicleData
 - [x] Phase 2 — Scene 正規化（`scene` crate、`HostState` / `Kinematics` / `Powertrain`、ego heuristic、単体テスト、実 esmini 接続確認済）
 - [x] Phase 3 — cpal 疎通（`audio-engine` crate、`audio_test` バイナリ、440Hz サイン再生で実機確認済）
 - [x] Phase 4 — 点火パルス合成（`powertrain` crate、I4 additive synth、`ice_test` バイナリで idle〜redline スイープ実機確認済）
-- [ ] Phase 5 〜
+- [x] Phase 5 — 排気管共鳴＋吸気＋メカノイズ（feedback comb + RBJ 並列 BP formants + rpm 駆動 LP 吸気ノイズ + HP メカノイズ）
+- [ ] Phase 6 〜
 
 ## 開発環境
 

@@ -71,7 +71,7 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` と `HostVehicleDa
 | `osi-client` | gRPC クライアント＆サーバースタブ、OSI protoバインディング、ストリーム受信 | Phase 1 完了（統合テスト付き） |
 | `scene` | OSI → 正規化 `HostState` / `Kinematics` / `Powertrain`、ego heuristic、時刻同期 | Phase 2 完了（5 unit tests） |
 | `dsp-core` | 汎用 DSP プリミティブ（オシレータ、IIR/FIR、FFT畳込み、ノイズ） | 未着手 |
-| `powertrain` | ICE/EV 音源モデル、`IceConfig`、`IceAdditiveSynth`（点火周波数上の harmonic stack） | Phase 4 スケルトン（I4 プリセット） |
+| `powertrain` | ICE/EV 音源モデル、`IceConfig`、`IceAdditiveSynth`（harmonic stack + exhaust comb/formants + intake/mech noise） | Phase 5 完了（I4 プリセット） |
 | `cabin` | キャビン伝達関数、FDN残響、構造伝搬ミックス | 未着手 |
 | `spatializer` | `trait Spatializer` ＋ バイノーラル (HRTF) / VBAP 実装 | 未着手 |
 | `audio-engine` | cpal 駆動、RTスレッド、パラメータ補間、音源オーケストレーション | Phase 3 スケルトン（sine tone 出力） |
@@ -287,7 +287,7 @@ service HostVehicleDataService {
 | **2** | Scene 正規化 | ✅ `scene` crate、`HostState` / `Kinematics` / `Powertrain`、`update_from_ground_truth` / `update_from_host_vehicle`、ego 識別ヒューリスティック（`host_vehicle_id.value` 優先、未設定時は `id.value` が唯一 unset の moving_object を ego と判定）、`stream_skew_seconds` で GT/HV タイムスタンプ差を提供。5 unit tests、実 esmini 接続で検証済 |
 | **3** | cpal 疎通 | ✅ `audio-engine` crate、`AudioEngine::start_sine`、`audio_test` バイナリで既定デバイスに対し f32 ストリームを開き 440 Hz サインを再生。`build_output_stream` の error callback 経由で stream error を `tracing::warn` + atomic counter にカウント、callback 件数・フレーム数・観測バッファ長を `AudioEngine` 側から polling 可能 |
 | **4** | 点火パルス合成 | ✅ `powertrain` crate、`IceAdditiveSynth` は点火周波数 `f_fire = cylinders × rpm / 120` を位相累算し、その上に harmonic stack（amplitude 配列で各倍音を指定）を積んで生成。低域グリッド用に 1-pole LP 白色ノイズを少量ミックス、`tanh` で soft-clip 後に出力ゲイン。I4 プリセットで idle(800)→redline(7000) スイープを実機で確認、cargo test 5 本緑 |
-| **5** | 排気管共鳴＋吸気＋メカノイズ | 並列 BP + コムフィルタ、吸気ノイズ、バルブ HF |
+| **5** | 排気管共鳴＋吸気＋メカノイズ | ✅ `powertrain` に RBJ biquad (LP/HP/BP) と feedback comb を追加。エンジンチェーンは `harmonic_stack → feedback_comb (exhaust_fundamental_hz から delay 計算、feedback 0.72) → 並列 BP formants → dry/wet mix` + 正規化 RPM でレベル変調される LP 吸気ノイズ + HP メカノイズ、最後に `tanh` soft-clip と output gain。I4 プリセットで音の違いを実機確認、cargo test 6 本緑（exhaust_chain_meaningfully_changes_output 含む） |
 | **6** | OSI→音源駆動 | `HostVehicleData.engine_rpm` で Phase 5 を鳴らす |
 | **7** | キャビン伝達関数 | パラメトリック EQ + 短残響 + 構造伝搬 Dry ミックス |
 | **8** | HRTF バイノーラル | SOFA HRIR ロード、partitioned convolution、正面固定で単一音源畳込み |
@@ -327,6 +327,7 @@ cargo run -p app              # Phase 2 以降
 - Phase 2（2026-04-12）: `scene` crate 追加、`HostState { kinematics, powertrain }` 正規化、`Kinematics` は GroundTruth.moving_object[ego] から、`Powertrain` は HostVehicleData.vehicle_powertrain + vehicle_brake_system から抽出してマージ。Ego 識別は `host_vehicle_id.value` 優先、未設定なら "id.value が唯一 unset の moving_object" を ego と判定（曖昧時は更新しない）。`stream_skew_seconds` で GT/HV タイムスタンプ差を公開。`app` バイナリは `tokio::select!` で両ストリームを単一タスクで消費、毎フレーム merged `HostState` を `tracing` ダンプ。単体テスト 5 本（explicit id / heuristic / ambiguous / powertrain-only / merged）緑、実 esmini で position=(1.80, -355.80), yaw=1.57, rpm=700, gear=1, others=2 を取得できることを確認
 - Phase 3（2026-04-12）: `audio-engine` crate 追加、`AudioEngine::start_sine(freq, amplitude)` で既定出力デバイスを開き f32 ステレオサインを再生。cpal の buffer size は `SupportedBufferSize::Range` 時に `Fixed(256)` を要求、Range が Unknown なら backend 任せ。RT コールバックは alloc/lock/syscall なし、`AtomicU64` による callbacks / samples_out / errors 計数と `AtomicU32` による `observed_frames_per_callback` のみ書き込み。`audio_test` バイナリ（`src/bin/audio_test.rs`）で `--freq / --seconds / --amplitude` 指定可能。実機 (Steinberg UR22C) で 440 Hz を amplitude=0.05 で 1 秒再生、sample_rate=44100、observed_frames_per_callback=441 (WASAPI shared mode 既定 ~10 ms)、errors=0 を確認
 - Phase 4（2026-04-13）: `powertrain` crate 追加、`IceConfig` プリセットと `IceAdditiveSynth` を実装。`audio-engine` の `start` API を factory 形式に汎用化（`FnOnce(ResolvedConfig) -> impl FnMut() -> f32`）して任意のサンプル生成器を差し替え可能に、`start_sine` はその薄いラッパーに格下げ。`IceAdditiveSynth::tick(rpm)` は点火周波数 `f_fire = cylinders × rpm / 120` の位相を累算、`Σ a_k · sin(k · phase)` で harmonic stack を合成、xorshift32 由来の白色ノイズを 1-pole LP した上で `noise_mix` 分だけミックス、最後に `tanh()` で soft-clip してから `output_gain` を掛ける。I4 プリセット（10 harmonics、idle 800 / redline 7000 rpm）、`ice_test` バイナリ（`src/bin/ice_test.rs`）で `--rpm` 固定モードと `--sweep --sweep-period N` 三角波モード。単体テスト 5 本（harmonics 形、firings/cycle、firings/sec at 6000rpm、silent below threshold、sweep bounded + RMS audibility floor）全緑、実機 (Steinberg UR22C) で 6 秒 idle→redline スイープを再生・確認
+- Phase 5（2026-04-13）: `powertrain` に RBJ biquad (LP/HP/BP 0 dB peak) と heap 確保済みの `FeedbackComb` を追加。`IceAdditiveSynth` のチェーンを `harmonic_stack → feedback_comb (delay = sample_rate / exhaust_fundamental_hz) → 並列 BP formant bank → dry/wet mix` に拡張し、低周波 LP 吸気ノイズ（`sqrt(rpm_norm)` レベル）と高周波 HP メカノイズ（`rpm_norm²` レベル）を XorShift32 白色から生成して加算。最終段で `tanh` soft-clip と `output_gain`。I4 プリセットは exhaust_fundamental 117 Hz（~1.5m 管）・feedback 0.72・3 本の formants (180/340/700 Hz) に更新。単体テスト 6 本（既存 5 + `exhaust_chain_meaningfully_changes_output_vs_dry_harmonic_stack` で wet と dry の RMS 差分エネルギーを検証）緑、実機 6 秒 idle→redline スイープで Phase 4 との差異を可聴で確認
 
 **次**
-- Phase 5: 排気管共鳴＋吸気＋メカノイズ — `powertrain` の harmonic stack に並列 BP + コムフィルタで exhaust 形成、intake/valve HF を追加
+- Phase 6: OSI → 音源駆動 — Phase 2 で整備した `SceneState.host().powertrain.rpm` を `IceAdditiveSynth::tick` に流し込み、`app` バイナリで esmini ストリームから実時間エンジン音を鳴らす
