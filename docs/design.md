@@ -69,7 +69,7 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` と `HostVehicleDa
 | クレート | 役割 | 状態 |
 |---|---|---|
 | `osi-client` | gRPC クライアント＆サーバースタブ、OSI protoバインディング、ストリーム受信 | Phase 1 完了（統合テスト付き） |
-| `scene` | OSI → 正規化 `HostState` / `WorldState`、補間、時刻同期 | 未着手 |
+| `scene` | OSI → 正規化 `HostState` / `Kinematics` / `Powertrain`、ego heuristic、時刻同期 | Phase 2 完了（5 unit tests） |
 | `dsp-core` | 汎用 DSP プリミティブ（オシレータ、IIR/FIR、FFT畳込み、ノイズ） | 未着手 |
 | `powertrain` | ICE/EV 音源モデル、`PowertrainConfig`、点火パルス合成 | 未着手 |
 | `cabin` | キャビン伝達関数、FDN残響、構造伝搬ミックス | 未着手 |
@@ -284,7 +284,7 @@ service HostVehicleDataService {
 |---|---|---|
 | **0** | 足回り | ✅ Cargo ワークスペース、OSI vendoring、tonic-build 疎通、`cargo check` 緑 |
 | **1** | OSI 受信 | ✅ `app` バイナリ (`osi-acoustic`) で両 gRPC ストリームに並行接続、先頭 N フレームを `tracing` ダンプ、`cargo test -p osi-client` 用のインプロセスモックサーバー統合テスト付き |
-| **2** | Scene 正規化 | `HostState { rpm, gear, throttle, brake, speed, accel, wheel_rates[4] }`、補間、時刻同期 |
+| **2** | Scene 正規化 | ✅ `scene` crate、`HostState` / `Kinematics` / `Powertrain`、`update_from_ground_truth` / `update_from_host_vehicle`、ego 識別ヒューリスティック（`host_vehicle_id.value` 優先、未設定時は `id.value` が唯一 unset の moving_object を ego と判定）、`stream_skew_seconds` で GT/HV タイムスタンプ差を提供。5 unit tests、実 esmini 接続で検証済 |
 | **3** | cpal 疎通 | 48 kHz / buf=256 で 440 Hz サイン再生、xrun 検出ログ |
 | **4** | 点火パルス合成 | I4 プリセットで idle〜レッドゾーンまで RPM スイープ、パラメータ直指定 |
 | **5** | 排気管共鳴＋吸気＋メカノイズ | 並列 BP + コムフィルタ、吸気ノイズ、バルブ HF |
@@ -323,7 +323,8 @@ cargo run -p app              # Phase 2 以降
 
 **完了**
 - Phase 0（2026-04-12）: Rust 1.94.1 (MSVC) 導入、OSI v3.7.0 vendoring、`osi-client` crate で tonic-build + protoc-bin-vendored による proto 生成疎通、`cargo check` 緑
-- Phase 1（2026-04-12）: `app` crate 追加、`osi-acoustic` バイナリで両 gRPC ストリームを tokio で並行購読、`tracing` でフレーム要約ダンプ。`osi-client` 側は `build_server(true)` 化して tonic 生成サーバートレイトを公開、インプロセスモックサーバーを用いた統合テスト（`tests/stream_smoke.rs`）で 100 フレームのラウンドトリップを検証
+- Phase 1（2026-04-12）: `app` crate 追加、`osi-acoustic` バイナリで両 gRPC ストリームを tokio で並行購読、`tracing` でフレーム要約ダンプ。`osi-client` 側は `build_server(true)` 化して tonic 生成サーバートレイトを公開、インプロセスモックサーバーを用いた統合テスト（`tests/stream_smoke.rs`）で 100 フレームのラウンドトリップを検証。実 esmini 接続確認で `host_vehicle_id.value` 未設定問題を発見、[docs/investigations/esmini-host-vehicle-id-missing.md](investigations/esmini-host-vehicle-id-missing.md) に調査依頼をまとめ、クライアント側は ego heuristic で回避する方針に
+- Phase 2（2026-04-12）: `scene` crate 追加、`HostState { kinematics, powertrain }` 正規化、`Kinematics` は GroundTruth.moving_object[ego] から、`Powertrain` は HostVehicleData.vehicle_powertrain + vehicle_brake_system から抽出してマージ。Ego 識別は `host_vehicle_id.value` 優先、未設定なら "id.value が唯一 unset の moving_object" を ego と判定（曖昧時は更新しない）。`stream_skew_seconds` で GT/HV タイムスタンプ差を公開。`app` バイナリは `tokio::select!` で両ストリームを単一タスクで消費、毎フレーム merged `HostState` を `tracing` ダンプ。単体テスト 5 本（explicit id / heuristic / ambiguous / powertrain-only / merged）緑、実 esmini で position=(1.80, -355.80), yaw=1.57, rpm=700, gear=1, others=2 を取得できることを確認
 
 **次**
-- Phase 2: `scene` crate — OSI → `HostState` 正規化、補間、時刻同期
+- Phase 3: cpal 疎通 — 48 kHz / buffer=256 で 440 Hz サイン再生、xrun 検出ログ
