@@ -22,10 +22,44 @@ use cabin::{CabinConfig, CabinFilter};
 use clap::Parser;
 use osi_client::{osi3, GroundTruthServiceClient, HostVehicleDataServiceClient};
 use powertrain::{IceAdditiveSynth, IceConfig};
+use road::{RoadNoiseConfig, RoadNoiseSource};
 use scene::SceneState;
 use spatializer::{NullSpatializer, SourcePosition, Spatializer, SyntheticBinauralHrtf};
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
+
+/// Per-wheel source position for a typical compact car, driver on the
+/// left of the cabin. Angles are radians.
+fn wheel_positions() -> [SourcePosition; 4] {
+    const FL_DEG: f32 = -20.0;
+    const FR_DEG: f32 = 35.0;
+    const RL_DEG: f32 = -150.0;
+    const RR_DEG: f32 = 145.0;
+    [
+        SourcePosition {
+            azimuth_rad: FL_DEG.to_radians(),
+            elevation_rad: 0.0,
+            distance_m: 1.0,
+        },
+        SourcePosition {
+            azimuth_rad: FR_DEG.to_radians(),
+            elevation_rad: 0.0,
+            distance_m: 1.6,
+        },
+        SourcePosition {
+            azimuth_rad: RL_DEG.to_radians(),
+            elevation_rad: 0.0,
+            distance_m: 1.4,
+        },
+        SourcePosition {
+            azimuth_rad: RR_DEG.to_radians(),
+            elevation_rad: 0.0,
+            distance_m: 1.8,
+        },
+    ]
+}
+
+const WHEEL_SEEDS: [u32; 4] = [0x01A1_5EED, 0x02B2_5EED, 0x03C3_5EED, 0x04D4_5EED];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -59,6 +93,14 @@ struct Args {
     #[arg(long, default_value_t = 0.0)]
     engine_azimuth_deg: f32,
 
+    /// Disable the four-wheel road noise path.
+    #[arg(long)]
+    no_road: bool,
+
+    /// Additional linear gain applied to the summed road noise contribution.
+    #[arg(long, default_value_t = 1.0)]
+    road_gain: f32,
+
     /// Fallback RPM used before the first HostVehicleData powertrain
     /// frame arrives, and whenever the scene's powertrain snapshot is
     /// invalid. Also used as the starting value for the audio thread's
@@ -79,23 +121,29 @@ struct Args {
 }
 
 /// Bridge between the control-thread scene loop and the RT audio
-/// callback. Holds the live `AudioEngine` and the lock-free RPM slot
-/// read by the synth closure.
+/// callback. Holds the live `AudioEngine` and the lock-free parameter
+/// slots read by the synth closure every sample.
 struct AudioBridge {
     engine: AudioEngine,
     rpm: Arc<AtomicU32>,
+    speed: Arc<AtomicU32>,
 }
 
 impl AudioBridge {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         idle_rpm: f32,
         smoothing_tau_ms: f32,
         cabin_enabled: bool,
         spatial_enabled: bool,
         engine_azimuth_rad: f32,
+        road_enabled: bool,
+        road_gain: f32,
     ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
+        let speed_slot = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let rpm_reader = Arc::clone(&rpm_slot);
+        let speed_reader = Arc::clone(&speed_slot);
 
         let engine = AudioEngine::start(move |cfg| {
             let sr = cfg.sample_rate as f32;
@@ -106,7 +154,8 @@ impl AudioBridge {
                 None
             };
 
-            let mut spatial: Box<dyn Spatializer> = if spatial_enabled {
+            // Engine spatializer (one source at --engine-azimuth-deg).
+            let mut engine_spatial: Box<dyn Spatializer> = if spatial_enabled {
                 let mut h = SyntheticBinauralHrtf::new(sr);
                 h.set_source_position(SourcePosition {
                     azimuth_rad: engine_azimuth_rad,
@@ -118,7 +167,26 @@ impl AudioBridge {
                 Box::new(NullSpatializer)
             };
 
+            // Four wheel road-noise sources, each at its own seed and
+            // wheel position. If spatialization is disabled they all
+            // still run through NullSpatializers so the road path keeps
+            // contributing (summed equally to L/R).
+            let wheels = wheel_positions();
+            let mut road_sources: [RoadNoiseSource; 4] = std::array::from_fn(|i| {
+                RoadNoiseSource::new(RoadNoiseConfig::compact_car(), sr, WHEEL_SEEDS[i])
+            });
+            let mut road_spatials: [Box<dyn Spatializer>; 4] = if spatial_enabled {
+                std::array::from_fn(|i| {
+                    let mut h = SyntheticBinauralHrtf::new(sr);
+                    h.set_source_position(wheels[i]);
+                    Box::new(h) as Box<dyn Spatializer>
+                })
+            } else {
+                std::array::from_fn(|_| Box::new(NullSpatializer) as Box<dyn Spatializer>)
+            };
+
             let mut rpm_smooth = idle_rpm;
+            let mut speed_smooth = 0.0_f32;
 
             // 1-pole IIR lowpass coefficient derived from the requested
             // time constant: y += (x - y) * alpha, with alpha chosen so
@@ -127,14 +195,30 @@ impl AudioBridge {
             let alpha = 1.0 - (-1.0 / tau_samples).exp();
 
             move || {
-                let target = f32::from_bits(rpm_reader.load(Ordering::Relaxed));
-                rpm_smooth += (target - rpm_smooth) * alpha;
-                let engine_out = synth.tick(rpm_smooth);
-                let mono = match cabin.as_mut() {
-                    Some(c) => c.process(engine_out),
-                    None => engine_out,
+                let rpm_target = f32::from_bits(rpm_reader.load(Ordering::Relaxed));
+                rpm_smooth += (rpm_target - rpm_smooth) * alpha;
+                let speed_target = f32::from_bits(speed_reader.load(Ordering::Relaxed));
+                speed_smooth += (speed_target - speed_smooth) * alpha;
+
+                // Engine path: synth → cabin → engine spatializer
+                let engine_mono = synth.tick(rpm_smooth);
+                let engine_coloured = match cabin.as_mut() {
+                    Some(c) => c.process(engine_mono),
+                    None => engine_mono,
                 };
-                spatial.process(mono)
+                let (mut l, mut r) = engine_spatial.process(engine_coloured);
+
+                // Road path: four wheels, each spatialized at its own position
+                if road_enabled {
+                    for i in 0..4 {
+                        let s = road_sources[i].tick(speed_smooth) * road_gain;
+                        let (wl, wr) = road_spatials[i].process(s);
+                        l += wl;
+                        r += wr;
+                    }
+                }
+
+                (l, r)
             }
         })
         .context("failed to start audio engine")?;
@@ -142,12 +226,18 @@ impl AudioBridge {
         Ok(Self {
             engine,
             rpm: rpm_slot,
+            speed: speed_slot,
         })
     }
 
     #[inline]
     fn set_rpm(&self, rpm: f32) {
         self.rpm.store(rpm.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn set_speed(&self, speed: f32) {
+        self.speed.store(speed.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -182,6 +272,8 @@ async fn main() -> Result<()> {
             !args.no_cabin,
             !args.no_spatial,
             engine_az_rad,
+            !args.no_road,
+            args.road_gain,
         ) {
             Ok(bridge) => {
                 let r = bridge.engine.resolved();
@@ -194,6 +286,8 @@ async fn main() -> Result<()> {
                     cabin = !args.no_cabin,
                     spatial = !args.no_spatial,
                     engine_azimuth_deg = args.engine_azimuth_deg,
+                    road = !args.no_road,
+                    road_gain = args.road_gain,
                     "audio engine started"
                 );
                 Some(bridge)
@@ -297,13 +391,19 @@ async fn run(args: &Args, audio: Option<&AudioBridge>) -> Result<()> {
             }
         }
 
-        // Push the latest powertrain RPM to the audio thread. If the
-        // scene's powertrain snapshot has no RPM (proto2 optional
-        // unset) the audio side simply keeps its previous target so
-        // the smoother glides rather than snapping back to idle.
+        // Push the latest powertrain RPM and kinematic speed to the
+        // audio thread. If the scene's powertrain snapshot has no RPM
+        // (proto2 optional unset) the audio side simply keeps its
+        // previous target so the smoother glides rather than snapping
+        // back to idle. The speed atomic defaults to 0 until the first
+        // valid GroundTruth arrives — road noise stays muted below the
+        // onset threshold so that is silent too.
         if let Some(bridge) = audio {
             if let Some(rpm) = scene.host().powertrain.rpm {
                 bridge.set_rpm(rpm as f32);
+            }
+            if scene.host().kinematics.valid {
+                bridge.set_speed(scene.host().kinematics.speed as f32);
             }
         }
 
