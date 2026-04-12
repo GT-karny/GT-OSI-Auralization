@@ -21,7 +21,8 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` / `HostVehicleData
 - [x] Phase 8a — 合成 HRTF binaural（`spatializer` crate、Woodworth ITD + 頭部シャドウ ILD + 1/r 減衰、`audio-engine` は stereo 対応、`spatial_test` で sweep demo、`osi-acoustic --no-spatial --engine-azimuth-deg` 付き）
 - [ ] Phase 8b — HUTUBS HRIR 実データ畳み込み（後回し）
 - [x] Phase 9 — 4輪ロードノイズ（`road` crate、ブラウン backbone + 220 Hz cavity + 900 Hz tread band、各輪独立シード + 個別 spatializer、`road_test` 単独再生と `osi-acoustic` の esmini 駆動で動作確認。音色のチューニングは追加調整の余地あり）
-- [ ] Phase 10 〜
+- [x] Phase 10 — 風切り音（`wind` crate、Curle 1955 / Strouhal / Blake 1986 文献ベース、Voss/Kellet pink noise + 速度比例 LPF sweep + V^3 振幅則、A-ピラー 2 音源を個別 spatializer 経由で混合）
+- [ ] Phase 11 〜
 
 ## 開発環境
 
