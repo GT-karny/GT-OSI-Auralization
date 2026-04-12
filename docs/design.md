@@ -75,7 +75,7 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` と `HostVehicleDa
 | `cabin` | キャビン伝達関数、FDN残響、構造伝搬ミックス | 未着手 |
 | `spatializer` | `trait Spatializer` ＋ バイノーラル (HRTF) / VBAP 実装 | 未着手 |
 | `audio-engine` | cpal 駆動、RTスレッド、パラメータ補間、音源オーケストレーション | Phase 3 スケルトン（sine tone 出力） |
-| `app` | main バイナリ (`osi-acoustic`)、CLI、（後期）egui GUI | Phase 1 スケルトン |
+| `app` | main バイナリ (`osi-acoustic`)、CLI、（後期）egui GUI | Phase 6 完了（OSI 駆動エンジン音） |
 
 ### 3.3 スレッディングモデル
 
@@ -288,7 +288,7 @@ service HostVehicleDataService {
 | **3** | cpal 疎通 | ✅ `audio-engine` crate、`AudioEngine::start_sine`、`audio_test` バイナリで既定デバイスに対し f32 ストリームを開き 440 Hz サインを再生。`build_output_stream` の error callback 経由で stream error を `tracing::warn` + atomic counter にカウント、callback 件数・フレーム数・観測バッファ長を `AudioEngine` 側から polling 可能 |
 | **4** | 点火パルス合成 | ✅ `powertrain` crate、`IceAdditiveSynth` は点火周波数 `f_fire = cylinders × rpm / 120` を位相累算し、その上に harmonic stack（amplitude 配列で各倍音を指定）を積んで生成。低域グリッド用に 1-pole LP 白色ノイズを少量ミックス、`tanh` で soft-clip 後に出力ゲイン。I4 プリセットで idle(800)→redline(7000) スイープを実機で確認、cargo test 5 本緑 |
 | **5** | 排気管共鳴＋吸気＋メカノイズ | ✅ `powertrain` に RBJ biquad (LP/HP/BP) と feedback comb を追加。エンジンチェーンは `harmonic_stack → feedback_comb (exhaust_fundamental_hz から delay 計算、feedback 0.72) → 並列 BP formants → dry/wet mix` + 正規化 RPM でレベル変調される LP 吸気ノイズ + HP メカノイズ、最後に `tanh` soft-clip と output gain。I4 プリセットで音の違いを実機確認、cargo test 6 本緑（exhaust_chain_meaningfully_changes_output 含む） |
-| **6** | OSI→音源駆動 | `HostVehicleData.engine_rpm` で Phase 5 を鳴らす |
+| **6** | OSI→音源駆動 | ✅ `osi-acoustic` バイナリは Phase 2 の `SceneState.host().powertrain.rpm` を取り出し、`Arc<AtomicU32>` (f32 bitcast) を control スレッドから audio スレッドに貼って per-sample LP 平滑（20 ms tau）の上で `IceAdditiveSynth::tick` に流す。RPM 欠損時は最後の target を保持、`--no-audio` でヘッドレスモード、`--idle-rpm` / `--smoothing-tau-ms` / `--log-every` を追加 |
 | **7** | キャビン伝達関数 | パラメトリック EQ + 短残響 + 構造伝搬 Dry ミックス |
 | **8** | HRTF バイノーラル | SOFA HRIR ロード、partitioned convolution、正面固定で単一音源畳込み |
 | **9** | 4 輪ロードノイズ | フィルタードノイズ + タイヤキャビティ共鳴、各輪を別位置で空間化 |
@@ -328,6 +328,7 @@ cargo run -p app              # Phase 2 以降
 - Phase 3（2026-04-12）: `audio-engine` crate 追加、`AudioEngine::start_sine(freq, amplitude)` で既定出力デバイスを開き f32 ステレオサインを再生。cpal の buffer size は `SupportedBufferSize::Range` 時に `Fixed(256)` を要求、Range が Unknown なら backend 任せ。RT コールバックは alloc/lock/syscall なし、`AtomicU64` による callbacks / samples_out / errors 計数と `AtomicU32` による `observed_frames_per_callback` のみ書き込み。`audio_test` バイナリ（`src/bin/audio_test.rs`）で `--freq / --seconds / --amplitude` 指定可能。実機 (Steinberg UR22C) で 440 Hz を amplitude=0.05 で 1 秒再生、sample_rate=44100、observed_frames_per_callback=441 (WASAPI shared mode 既定 ~10 ms)、errors=0 を確認
 - Phase 4（2026-04-13）: `powertrain` crate 追加、`IceConfig` プリセットと `IceAdditiveSynth` を実装。`audio-engine` の `start` API を factory 形式に汎用化（`FnOnce(ResolvedConfig) -> impl FnMut() -> f32`）して任意のサンプル生成器を差し替え可能に、`start_sine` はその薄いラッパーに格下げ。`IceAdditiveSynth::tick(rpm)` は点火周波数 `f_fire = cylinders × rpm / 120` の位相を累算、`Σ a_k · sin(k · phase)` で harmonic stack を合成、xorshift32 由来の白色ノイズを 1-pole LP した上で `noise_mix` 分だけミックス、最後に `tanh()` で soft-clip してから `output_gain` を掛ける。I4 プリセット（10 harmonics、idle 800 / redline 7000 rpm）、`ice_test` バイナリ（`src/bin/ice_test.rs`）で `--rpm` 固定モードと `--sweep --sweep-period N` 三角波モード。単体テスト 5 本（harmonics 形、firings/cycle、firings/sec at 6000rpm、silent below threshold、sweep bounded + RMS audibility floor）全緑、実機 (Steinberg UR22C) で 6 秒 idle→redline スイープを再生・確認
 - Phase 5（2026-04-13）: `powertrain` に RBJ biquad (LP/HP/BP 0 dB peak) と heap 確保済みの `FeedbackComb` を追加。`IceAdditiveSynth` のチェーンを `harmonic_stack → feedback_comb (delay = sample_rate / exhaust_fundamental_hz) → 並列 BP formant bank → dry/wet mix` に拡張し、低周波 LP 吸気ノイズ（`sqrt(rpm_norm)` レベル）と高周波 HP メカノイズ（`rpm_norm²` レベル）を XorShift32 白色から生成して加算。最終段で `tanh` soft-clip と `output_gain`。I4 プリセットは exhaust_fundamental 117 Hz（~1.5m 管）・feedback 0.72・3 本の formants (180/340/700 Hz) に更新。単体テスト 6 本（既存 5 + `exhaust_chain_meaningfully_changes_output_vs_dry_harmonic_stack` で wet と dry の RMS 差分エネルギーを検証）緑、実機 6 秒 idle→redline スイープで Phase 4 との差異を可聴で確認
+- Phase 6（2026-04-13）: `osi-acoustic` メインバイナリを全面書き換え、Phase 2 の `SceneState` と Phase 5 の `IceAdditiveSynth` を結合。`AudioBridge` が `Arc<AtomicU32>` (f32 bitcast) を握り、control スレッド（tokio `select!` で GT/HV を交互消費）が毎フレーム `scene.host().powertrain.rpm` を書き、audio スレッド側のクロージャが毎サンプル `Relaxed` ロードして 20 ms tau の 1-pole IIR 平滑経由で `IceAdditiveSynth::tick` を駆動。RPM 欠損時は最後の target を保持する設計で急変なし。CLI に `--no-audio`（ヘッドレス）、`--idle-rpm`（初期／フォールバック値）、`--smoothing-tau-ms`、`--log-every` を追加、`app/Cargo.toml` に `default-run = "osi-acoustic"` を設定。実 esmini 接続で ego_id=Some(14)（esmini 側の `host_vehicle_id.value` も現状では populate されていることを確認）、speed 21.3→23.8→14.5 m/s と rpm 6234→6500→2605 の加速→フル加速→リミット→スロットル抜き→ブレーキング→低回転のシナリオを追従して音が変化、callbacks 570 / errors 0 で完走
 
 **次**
-- Phase 6: OSI → 音源駆動 — Phase 2 で整備した `SceneState.host().powertrain.rpm` を `IceAdditiveSynth::tick` に流し込み、`app` バイナリで esmini ストリームから実時間エンジン音を鳴らす
+- Phase 7: キャビン伝達関数 — パラメトリック EQ（50–200 Hz 盛り、500–1k ディップ、4k+ ロールオフ）と短残響 FDN、構造伝搬 Dry ミックスで "車内" キャラクタを与える
