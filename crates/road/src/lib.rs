@@ -62,18 +62,6 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn lowpass(freq_hz: f32, q: f32, sample_rate: f32) -> Self {
-        let (cos_w0, sin_w0) = Self::prewarp(freq_hz, sample_rate);
-        let alpha = sin_w0 / (2.0 * q.max(0.1));
-        let b0 = (1.0 - cos_w0) * 0.5;
-        let b1 = 1.0 - cos_w0;
-        let b2 = (1.0 - cos_w0) * 0.5;
-        let a0 = 1.0 + alpha;
-        let a1 = -2.0 * cos_w0;
-        let a2 = 1.0 - alpha;
-        Self::normalize(b0, b1, b2, a0, a1, a2)
-    }
-
     fn bandpass_0db(freq_hz: f32, q: f32, sample_rate: f32) -> Self {
         let (cos_w0, sin_w0) = Self::prewarp(freq_hz, sample_rate);
         let alpha = sin_w0 / (2.0 * q.max(0.1));

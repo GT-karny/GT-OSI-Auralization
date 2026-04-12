@@ -19,6 +19,7 @@ powertrain = { path = "../powertrain" }
 cabin = { path = "../cabin" }
 spatializer = { path = "../spatializer" }
 road = { path = "../road" }
+wind = { path = "../wind" }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }

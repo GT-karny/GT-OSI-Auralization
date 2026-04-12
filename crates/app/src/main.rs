@@ -27,6 +27,7 @@ use scene::SceneState;
 use spatializer::{NullSpatializer, SourcePosition, Spatializer, SyntheticBinauralHrtf};
 use tokio_stream::StreamExt;
 use tracing::{info, warn};
+use wind::{WindNoiseConfig, WindNoiseSource};
 
 /// Per-wheel source position for a typical compact car, driver on the
 /// left of the cabin. Angles are radians.
@@ -60,6 +61,26 @@ fn wheel_positions() -> [SourcePosition; 4] {
 }
 
 const WHEEL_SEEDS: [u32; 4] = [0x01A1_5EED, 0x02B2_5EED, 0x03C3_5EED, 0x04D4_5EED];
+
+/// Left / right A-pillar source positions for the wind-noise voices.
+fn wind_positions() -> [SourcePosition; 2] {
+    const L_DEG: f32 = -45.0;
+    const R_DEG: f32 = 45.0;
+    [
+        SourcePosition {
+            azimuth_rad: L_DEG.to_radians(),
+            elevation_rad: 0.0,
+            distance_m: 0.6,
+        },
+        SourcePosition {
+            azimuth_rad: R_DEG.to_radians(),
+            elevation_rad: 0.0,
+            distance_m: 0.6,
+        },
+    ]
+}
+
+const WIND_SEEDS: [u32; 2] = [0x1111_F00D, 0x2222_F00D];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -101,6 +122,14 @@ struct Args {
     #[arg(long, default_value_t = 1.0)]
     road_gain: f32,
 
+    /// Disable the A-pillar wind-noise path.
+    #[arg(long)]
+    no_wind: bool,
+
+    /// Additional linear gain applied to the summed wind noise contribution.
+    #[arg(long, default_value_t = 1.0)]
+    wind_gain: f32,
+
     /// Fallback RPM used before the first HostVehicleData powertrain
     /// frame arrives, and whenever the scene's powertrain snapshot is
     /// invalid. Also used as the starting value for the audio thread's
@@ -139,6 +168,8 @@ impl AudioBridge {
         engine_azimuth_rad: f32,
         road_enabled: bool,
         road_gain: f32,
+        wind_enabled: bool,
+        wind_gain: f32,
     ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
         let speed_slot = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
@@ -185,6 +216,21 @@ impl AudioBridge {
                 std::array::from_fn(|_| Box::new(NullSpatializer) as Box<dyn Spatializer>)
             };
 
+            // Two wind sources at the left and right A-pillars.
+            let wind_pos = wind_positions();
+            let mut wind_sources: [WindNoiseSource; 2] = std::array::from_fn(|i| {
+                WindNoiseSource::new(WindNoiseConfig::compact_car(), sr, WIND_SEEDS[i])
+            });
+            let mut wind_spatials: [Box<dyn Spatializer>; 2] = if spatial_enabled {
+                std::array::from_fn(|i| {
+                    let mut h = SyntheticBinauralHrtf::new(sr);
+                    h.set_source_position(wind_pos[i]);
+                    Box::new(h) as Box<dyn Spatializer>
+                })
+            } else {
+                std::array::from_fn(|_| Box::new(NullSpatializer) as Box<dyn Spatializer>)
+            };
+
             let mut rpm_smooth = idle_rpm;
             let mut speed_smooth = 0.0_f32;
 
@@ -213,6 +259,16 @@ impl AudioBridge {
                     for i in 0..4 {
                         let s = road_sources[i].tick(speed_smooth) * road_gain;
                         let (wl, wr) = road_spatials[i].process(s);
+                        l += wl;
+                        r += wr;
+                    }
+                }
+
+                // Wind path: two A-pillar sources.
+                if wind_enabled {
+                    for i in 0..2 {
+                        let s = wind_sources[i].tick(speed_smooth) * wind_gain;
+                        let (wl, wr) = wind_spatials[i].process(s);
                         l += wl;
                         r += wr;
                     }
@@ -274,6 +330,8 @@ async fn main() -> Result<()> {
             engine_az_rad,
             !args.no_road,
             args.road_gain,
+            !args.no_wind,
+            args.wind_gain,
         ) {
             Ok(bridge) => {
                 let r = bridge.engine.resolved();
@@ -288,6 +346,8 @@ async fn main() -> Result<()> {
                     engine_azimuth_deg = args.engine_azimuth_deg,
                     road = !args.no_road,
                     road_gain = args.road_gain,
+                    wind = !args.no_wind,
+                    wind_gain = args.wind_gain,
                     "audio engine started"
                 );
                 Some(bridge)
