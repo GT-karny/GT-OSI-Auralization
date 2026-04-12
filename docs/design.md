@@ -296,10 +296,14 @@ service HostVehicleDataService {
 | **8b** | HUTUBS HRIR 実データ | Phase 8b 予定: HUTUBS 1 subject を Python で独自バイナリに変換して vendoring、partitioned convolution で畳み込み |
 | **9** | 4 輪ロードノイズ | ✅ `road` crate、`RoadNoiseSource` はブラウン (leaky integrator) バックボーン + 220 Hz cavity BP + 900 Hz tread BP を speed^1.4 でレベル変調。`osi-acoustic` に 4 輪分の `RoadNoiseSource` と `SyntheticBinauralHrtf` (各輪位置は FL -20° / FR +35° / RL -150° / RR +145°) を実装、scene.kinematics.speed を `Arc<AtomicU32>` で audio スレッドに渡す。CLI に `--no-road` / `--road-gain`、単独再生は `road_test` バイナリ。音色は "海っぽさ" が残るので将来的にチューニング対象 |
 | **10** | 風切り音 | ✅ `wind` crate、`WindNoiseSource` は Voss/Kellet pink noise → 速度比例の 1-pole LPF (Strouhal scaling) → Curle 1955 の `U^3` 振幅則 → ごく控えめな 18 Hz buffeting LFO (depth 0.05、窓閉め想定)。compact_car プリセット (onset 3 m/s、reference 30 m/s、cutoff 300 → 6000 Hz)。`osi-acoustic` に L/R A-ピラー 2 音源を個別 spatializer 経由で混合、`--no-wind` / `--wind-gain` を追加、単独再生は `wind_test` バイナリ |
-| **11** | プリセット切替 | I4 / I6 / V6 / V8xp / V8fp / Flat6 / EV、TOML 定義 |
-| **12** | GUI | egui でシーン鳥瞰図、RPM メーター、スペクトル、プリセット選択 UI |
-| **後続** | VBAP マルチ ch | 8.1ch 実機利用可能時点で |
-| **後続** | 他車・環境音 | `GroundTruth.moving_object[]` 連動、SFX 資産管理 |
+| **11** | プリセット切替 | **未着手**。`powertrain` に `trait PowertrainModel` を導入し、`IceAdditiveSynth` と新設 `EvMotorSynth` を `Box<dyn PowertrainModel>` で扱えるようにする。ICE 側は I4 / I6 / V6 / V8 flat-plane / Flat-6 の均等発火プリセットを `IceConfig` 定数関数で追加、CLI に `--powertrain <preset>` を新設。V8 cross-plane の "ドロドロ" は個別の不均等発火モデル（気筒別 firing angle 配列と per-sample crank tracking）が必要なので Phase 11b として別立て |
+| **11b** | V8 cross-plane 不均等発火 | **未着手**。Phase 4 初版で準備した crank-angle 積分 + 気筒別 firing offset の仕組みを復活させ、左右バンク収束による半次数成分を再現。Phase 5 の排気管共鳴と合成して "American V8 burble" を目指す |
+| **12** | GUI | **未着手**。`egui` + `eframe` でシーン鳥瞰図（ego + 他 moving_object を 2D にプロット）、RPM メーター / ゲージ、出力スペクトル表示（`realfft` ベース）、プリセット選択ドロップダウン、`--no-*` フラグ群の live toggle を実装。GUI からの操作は scene 同様 `Arc<AtomicU32>` / `ArcSwap` 経由で audio スレッドに伝える |
+| **後続** | VBAP マルチ ch | **未着手**。`trait Spatializer` の実装として `Vbap(SpeakerLayout)` を追加。任意スピーカー配置（7.1 / 8.1 / カスタム）に対応。8.1ch 実機が利用可能になり次第に実装・検証 |
+| **後続** | 他車・環境音 | **未着手**。`GroundTruth.moving_object[]` 連動で他車（エンジン音 or タイヤ音の遠方版）を個別 spatializer で配置。`environment.precipitation` で雨天ロードノイズ、クラクション等の SFX 資産管理も含む |
+| **後続** | HUTUBS 実 HRIR | **未着手 (Phase 8b)**。CC BY 4.0 の HUTUBS database から 1 subject をダウンロードし、Python スクリプト (`scripts/convert_hutubs.py` 予定) で SOFA (NetCDF-4) を独自のシンプルなバイナリ形式に前処理、Rust 側で mmap + partitioned overlap-save で畳み込む。`spatializer` に `HutubsHrtf` impl を追加して合成 HRTF と差し替え可能に。データ 1 subject でおよそ 5–10 MB |
+| **後続** | road / wind チューニング | **未着手**。Phase 9 の road noise は "深めの海" character が残る、tread 含有率・ブラウンのスロープ・BPF Q の再調整余地あり。Phase 10 の wind noise は文献ベース初版を実装済みだが、実車の IR 測定との比較による検証と微調整は未実施 |
+| **後続** | `dsp-core` crate 抽出 | **未着手**。`powertrain` / `cabin` / `road` / `wind` の 4 crate に `Biquad` / `XorShift32` のローカルコピーが重複している。shared crate に移して単一化 |
 
 ## 8. 開発環境
 
@@ -337,6 +341,12 @@ cargo run -p app              # Phase 2 以降
 - Phase 9（2026-04-13）: `road` crate 追加、`RoadNoiseSource` を4輪並列で `osi-acoustic` に統合。音源は leaky-integrator ブラウンノイズ backbone + 220 Hz tire cavity BP + 900 Hz tread band BP の 3 voice を `speed^1.4` でレベル変調し、onset 速度 0.8 m/s 以下は無音。`RoadNoiseConfig::compact_car` プリセットと、別シード 4 本で決定論的に非相関な 4 車輪ストリームを生成。`AudioBridge` に `speed: Arc<AtomicU32>` を追加、control ループが毎フレーム `scene.host().kinematics.speed` を書き込み、audio スレッドは 20 ms tau 平滑してから全 4 ソースを tick。4 車輪は `SyntheticBinauralHrtf` を個別インスタンス化して FL -20°/1.0 m, FR +35°/1.6 m, RL -150°/1.4 m, RR +145°/1.8 m に配置 (LHD 想定)。`--no-road` / `--road-gain` CLI フラグと、単独再生用 `road_test` バイナリ（triangle speed sweep 0 → `--max-speed` → 0）を追加。単体テスト 4 本（onset silence / reference-speed audibility / monotonic speed→RMS / decorrelated seeds）緑、実 esmini で engine + road ミックスを確認。音色は "深めの海" と評されるレベルに留まっており、将来 tread 含有率・ブラウンのスロープ・BPF Q の再調整余地あり
 - Phase 10（2026-04-13）: `wind` crate 追加、文献ベースの車内風切り音源として `WindNoiseSource` を実装。物理的根拠は (1) Curle, *The Influence of Solid Boundaries Upon Aerodynamic Sound* (Proc. R. Soc. A, 1955) の表面境界型乱流放射の `U^6` パワー（圧力 `U^3`）則、(2) Strouhal scaling による特徴周波数 `f ∝ U` からの LPF 動的カットオフ、(3) Blake, *Mechanics of Flow-Induced Sound and Vibration* (1986) ほかの実測スペクトルが 100 Hz〜2 kHz 帯で概ね 1/f (pink) であること。実装は Voss/Kellet の parallel-one-pole pink noise → 速度線形 1-pole LPF (300 Hz @ 0 m/s, 6000 Hz @ 30 m/s) → `(U/Uref)^3` 振幅則。窓閉め状態の弱い buffeting として 18 Hz depth 0.05 の LFO を残留。`osi-acoustic` に L -45° / R +45° / 0.6 m の A-ピラー 2 音源を追加 (個別 `SyntheticBinauralHrtf` 経由で spatialize)、CLI に `--no-wind` / `--wind-gain`、単独再生は `wind_test` バイナリ（triangle speed sweep 0 → max → 0）。単体テスト 4 本（onset silence / reference-speed audibility / Curle-like cubic growth / decorrelated seeds）緑
 
-**次**
-- Phase 11: プリセット切替 — `powertrain` に I4 以外のプリセット（I6 / V6 / V8 cross-plane / V8 flat-plane / Flat-6 / EV 等）を追加し、TOML もしくは CLI で実行時切替
-- Phase 8b (HUTUBS HRIR 実データ)、road / wind 音色のさらなるチューニングは Phase 11 以降に再訪
+**ここで一旦実装は休止**。Phase 10 までで「esmini の実データから engine + cabin + 4輪 road + 2音源 wind の全音源が HRTF 空間化経由で stereo 出力される」最小動作系は揃った。Phase 11 以降の具体的な作業内容は直前の Phase 11 / 11b / 12 / 後続 行に記載済み。
+
+**未着手の優先候補**
+- Phase 11: プリセット切替（`trait PowertrainModel` 抽象化、I6 / V6 / V8 flat-plane / Flat-6 / EV 追加、CLI 切替）
+- Phase 12: egui GUI（シーン鳥瞰図、メーター、プリセット UI、live toggle）
+- Phase 11b: V8 cross-plane の不均等発火（crank-angle 積分復活）
+- Phase 8b: HUTUBS 実測 HRIR 取り込み（合成 HRTF の差し替え）
+- road / wind 音色のチューニング（実車測定との比較、tread 含有率、brown slope、BPF Q）
+- `dsp-core` crate 抽出（`Biquad` / `XorShift32` の 4 crate 重複を解消）
