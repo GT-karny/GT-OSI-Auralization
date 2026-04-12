@@ -1,0 +1,328 @@
+# 設計ドキュメント — OSI Acoustic Scene Simulator
+
+## 1. 概要
+
+ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` と `HostVehicleData` を gRPC のサーバーストリーミング RPC で受信し、受信した車両状態・環境情報からリアルタイムに車内音響シーンを合成するクライアントアプリケーション。
+
+ドライバー着座位置を原点とした音響空間を再構築し、エンジン／モーター音、4輪のロードノイズ、風切り音、他車・環境音を物理インスパイアな合成モデルで生成、最終段でヘッドホン向けバイノーラル (HRTF) または 8.1ch 等のスピーカー向け VBAP に空間化して出力する。
+
+## 2. ゴール / 非ゴール
+
+### ゴール
+
+- OSI の実データ駆動で、車内で聴いているような音響体験をリアルタイム再現する
+- ICE (NA / 過給)・EV・車種を差し替え可能な抽象化を持つ
+- 加算合成・物理インスパイアな音源モデルで "ゲーム音っぽさ" を避ける
+- ヘッドホン／マルチchスピーカーを同じ抽象で切替可能にする
+- オーディオコールバックのドロップアウトが発生しないRTセーフ設計
+
+### 非ゴール（当面）
+
+- gRPC サーバー側（esmini ラッパー等）の実装。本リポジトリはクライアント専業
+- 車外視点での音響シミュレーション（バイスタンダー視点）
+- 振動（触覚）フィードバック
+- プラグイン (VST / AU / CLAP) 化
+
+## 3. アーキテクチャ
+
+### 3.1 高レベルデータフロー
+
+```
+┌─────────────────┐         ┌──────────────────┐         ┌───────────────┐
+│  esmini / 他    │         │ osi-client       │         │ scene         │
+│  (別プロセス,   │ gRPC    │  GroundTruthSvc  │  mpsc   │  HostState    │
+│   別マシンでも  │────────▶│  HostVehicleSvc  │────────▶│  正規化・補間  │
+│   よい)         │         │  (tonic async)   │         │               │
+└─────────────────┘         └──────────────────┘         └──────┬────────┘
+                                                                │
+                                                                ▼ ParameterUpdate
+                                                      ┌────────────────────┐
+                                                      │ audio-engine (RT)  │
+                                                      │  ┌──────────────┐  │
+                                                      │  │ powertrain   │  │
+                                                      │  ├──────────────┤  │
+                                                      │  │ road noise×4 │  │
+                                                      │  ├──────────────┤  │
+                                                      │  │ wind         │  │
+                                                      │  ├──────────────┤  │
+                                                      │  │ other vehs   │  │
+                                                      │  └──────┬───────┘  │
+                                                      │         ▼          │
+                                                      │  ┌──────────────┐  │
+                                                      │  │ cabin        │  │
+                                                      │  │ (EQ + FDN)   │  │
+                                                      │  └──────┬───────┘  │
+                                                      │         ▼          │
+                                                      │  ┌──────────────┐  │
+                                                      │  │ spatializer  │  │
+                                                      │  │  Binaural /  │  │
+                                                      │  │  VBAP        │  │
+                                                      │  └──────┬───────┘  │
+                                                      └─────────┼──────────┘
+                                                                ▼
+                                                           cpal output
+                                                       (headphone / 8.1ch)
+```
+
+### 3.2 クレート構成（ワークスペース）
+
+| クレート | 役割 | 状態 |
+|---|---|---|
+| `osi-client` | gRPC クライアント、OSI protoバインディング、ストリーム受信 | Phase 0 スケルトン済 |
+| `scene` | OSI → 正規化 `HostState` / `WorldState`、補間、時刻同期 | 未着手 |
+| `dsp-core` | 汎用 DSP プリミティブ（オシレータ、IIR/FIR、FFT畳込み、ノイズ） | 未着手 |
+| `powertrain` | ICE/EV 音源モデル、`PowertrainConfig`、点火パルス合成 | 未着手 |
+| `cabin` | キャビン伝達関数、FDN残響、構造伝搬ミックス | 未着手 |
+| `spatializer` | `trait Spatializer` ＋ バイノーラル (HRTF) / VBAP 実装 | 未着手 |
+| `audio-engine` | cpal 駆動、RTスレッド、パラメータ補間、音源オーケストレーション | 未着手 |
+| `app` | main バイナリ、CLI、（後期）egui GUI | 未着手 |
+
+### 3.3 スレッディングモデル
+
+```
+┌─────────────────┐    ┌──────────────────┐    ┌─────────────────────┐
+│ tokio runtime   │    │ control loop     │    │ audio callback      │
+│ (tonic async)   │    │ (~200 Hz)        │    │ (RTスレッド)         │
+│                 │    │                  │    │                     │
+│ StreamGT        │──▶│ latest OSI pull  │──▶│ 48kHz / buf=256     │
+│ StreamHV        │ mpsc │ HostState update │ rtrb│ alloc/lock 禁止   │
+│ 2 並行タスク     │    │ ParameterUpdate  │ SPSC│ 補間→合成→空間化  │
+└─────────────────┘    └──────────────────┘    └─────────┬───────────┘
+                                                         ▼
+                                                     cpal output
+```
+
+- **tokio タスク** ×2: `StreamGroundTruth` と `StreamHostVehicleData` を並行購読、mpsc で control loop に流す
+- **control loop** (~200 Hz): 最新 OSI をpull、`HostState` / `WorldState` を更新、`ParameterUpdate` をロックフリーキュー (`rtrb`) 経由で RT スレッドへ投入
+- **audio callback (RT)**: alloc・lock・syscall・ログ出力を禁止。ringbuf からパラメータを取り出し→補間→音源合成→空間化→出力バッファ書き込みのみ
+
+この分離により「gRPC が詰まっても音は途切れない／音がドロップしてもシーン更新は続く」を担保する。
+
+### 3.4 主要 trait（抽象化の核）
+
+```rust
+pub trait SoundSource: Send {
+    fn render(&mut self, state: &HostState, out: &mut [f32], sr: f32);
+    fn position(&self) -> SourcePosition;  // ドライバー基準のローカル座標
+}
+
+pub trait Spatializer: Send {
+    fn process(&mut self, srcs: &[RenderedSource], out: &mut [f32]);
+    fn channel_count(&self) -> usize;
+}
+// impl: BinauralHrtf, Vbap(SpeakerLayout)
+
+pub trait PowertrainModel: Send {
+    fn tick(&mut self, state: &HostState, out: &mut [f32], sr: f32);
+}
+// impl: IceAdditiveSynth, EvMotorSynth
+```
+
+## 4. 音響 DSP 設計
+
+### 4.1 ICE エンジン音 — 点火パルスベース加算合成
+
+純粋なサイン波スタックではなく、**点火パルス列 → 燃焼パルス整形 → 排気管共鳴** のチェーンで生成する。これにより気筒数・バンク角・点火順序を物理パラメータとして表現でき、V8 クロスプレーンの "ドロドロ" や フラットプレーン V8 の甲高さ、フラット4のビート感が自動的に再現される。
+
+```
+┌────────────────┐   ┌────────────────┐   ┌────────────────┐
+│ クランク角積分 │──▶│ 点火イベント   │──▶│ 燃焼パルス整形 │
+│ (RPM→ω積分)    │   │ (気筒順+位相)  │   │ (減衰正弦/FIR) │
+└────────────────┘   └────────────────┘   └────────┬───────┘
+                                                    ▼
+                                           ┌────────────────┐
+                                           │ 排気管共鳴     │
+                                           │ (並列BP+コム)  │
+                                           └────────┬───────┘
+                                                    ▼
+                                          +吸気ノイズ +メカノイズ
+                                          +微小RPMジッタ
+```
+
+**`PowertrainConfig` パラメータ（抜粋）**
+
+```rust
+pub struct PowertrainConfig {
+    pub kind: PowertrainKind,  // ICE | EV
+    // ICE
+    pub cylinders: u8,
+    pub firing_order: Vec<u8>,
+    pub bank_angle_deg: f32,    // 0:直, 90:V8, 180:フラット
+    pub cross_plane: bool,
+    pub exhaust_length_m: f32,
+    pub harmonic_profile: Vec<f32>,
+    pub idle_rpm: u32,
+    pub redline_rpm: u32,
+    // EV
+    pub pole_pairs: u8,
+    pub pwm_carrier_hz: f32,
+}
+```
+
+プリセット: `I4_NA`, `I6_NA`, `V6`, `V8_CROSSPLANE`, `V8_FLATPLANE`, `FLAT6`, `EV_4POLE` 他。TOML で記述し実行時切替。
+
+### 4.2 EV モーター音
+
+- モーター極対数 × 回転数 → 基本周波数（ポール通過周波数）
+- インバーター PWM キャリア（5–20 kHz）のサイドバンド生成 → 特徴的な "ヒューン" 音
+- リダクションギア音（高次のサイン＋ノイズ変調）
+
+### 4.3 ロードノイズ
+
+- **4 輪独立** の音源。各輪位置にドライバー基準座標で配置
+- 速度依存のフィルタードノイズ（ブラウン／ピンク）
+- **タイヤキャビティ共鳴**: ~220 Hz 付近のナローQピーク（車種・タイヤサイズで可変）
+- 路面タイプ依存のスペクトル整形（アスファルト／コンクリート／荒面／ウェット）
+- OSI の `HostVehicleData.vehicle_wheels[*].rotation_rate` からスリップ率を推定し、スキール音をモジュレート（応用）
+
+### 4.4 風切り音
+
+- 速度² でレベル増（空気力学）
+- 速度上昇でスペクトル重心が高域へ
+- 低域のバフェッティング（境界層剥離由来の揺らぎ）
+- A ピラー／ミラー付近から発生する複数音源として扱う
+
+### 4.5 キャビン伝達関数
+
+車内は残響ではなく「フィルタ＋短い早期反射」が支配的。
+
+- **パラメトリック EQ**: 50–200 Hz 盛り（こもり）、500 Hz–1 kHz ディップ、4 kHz 以上ロールオフ
+- **短残響 FDN**: RT60 ~0.1 秒の Feedback Delay Network（8 ライン程度）
+- **構造伝搬ミックス**: エンジン低域の一部を HRTF をバイパスして LPF 経由で加算（"全方向から来る" 感）
+
+### 4.6 空間化
+
+#### バイノーラル（ヘッドホン）
+
+- SOFA 形式 HRIR をロード（MIT KEMAR 等）
+- Partitioned convolution（FFT ブロック畳込み）で per-source に適用
+- ±2° のマイクロジッタを乗せて「頭に張り付く感」を回避
+- 初期実装は正面固定、後で音源方位に応じた動的選択
+
+#### マルチチャンネル（スピーカー）
+
+- **VBAP (Vector-Based Amplitude Panning)** を自前実装
+- 任意のスピーカー配置 (7.1 / 8.1 / 独自) に対応
+- ユーザーが所有するハードウェアに合わせて後期フェーズで検証
+
+`trait Spatializer` により動的切替可能。
+
+## 5. OSI 統合
+
+### 5.1 vendoring
+
+- `third_party/osi/` に OSI v3.7.0 を vendored（`open-simulation-interface` リポジトリ `v3.7.0` タグ）
+- proto ファイルは `third_party/osi/osi3/*.proto` に再配置
+- 内部 import を `import "osi3/..."` 形式にリライト（ユーザーサービス proto のスタイルに合わせて統一）
+- `osi_version.proto.in` を `VERSION` ファイルの値 (`3.7.0`) で展開して `osi3/osi_version.proto` を生成
+
+### 5.2 サービス定義
+
+`proto/` 配下にユーザー定義の gRPC サーバーストリーミング RPC が 2 つ:
+
+```proto
+service GroundTruthService {
+    rpc StreamGroundTruth(google.protobuf.Empty) returns (stream osi3.GroundTruth);
+}
+
+service HostVehicleDataService {
+    rpc StreamHostVehicleData(google.protobuf.Empty) returns (stream osi3.HostVehicleData);
+}
+```
+
+### 5.3 ビルド時生成
+
+- `tonic-build 0.12` が `prost-build` 経由で Rust コード生成
+- `protoc` は `protoc-bin-vendored` crate が build.rs でバイナリパスを解決、システムインストール不要
+- include path: `proto/` と `third_party/osi/`
+- 生成物は `osi_client::osi3::*`（OSI メッセージ群）と `osi_client::osi::server::*`（サービスクライアント）
+
+### 5.4 音源駆動に使う主要フィールド
+
+**`HostVehicleData`**
+
+| フィールド | 用途 |
+|---|---|
+| `vehicle_powertrain.engine_rpm` | ICE エンジン音の基本周波数 |
+| `vehicle_powertrain.gear_transmission` | ギアレシオ推定（速度との整合） |
+| `vehicle_powertrain.pedal_position_acceleration` | 負荷・ON/OFF throttle 判定 |
+| `vehicle_powertrain.pedal_position_brake` | エンブレ／減速音 |
+| `vehicle_wheels[i].rotation_rate` | 4 輪ロードノイズのモジュレーション |
+| `vehicle_brake_system.*` | ブレーキ鳴き、ABS鳴動 |
+| `vehicle_motion.velocity` | 風切り音、速度依存ノイズ |
+| `vehicle_motion.acceleration` | ブースト音、加速時のスペクトル変化 |
+
+**`GroundTruth`**
+
+| フィールド | 用途 |
+|---|---|
+| `moving_object[]` (ego 以外) | 他車音源の空間配置 |
+| `environment.precipitation` | 雨天時のロードノイズ変化 |
+| `environment.ambient_illumination` | （参考、音源には未使用） |
+| `lane_boundary[].classification.type` | 路面タイプ推定（応用） |
+
+## 6. 技術スタック
+
+| 用途 | クレート | 備考 |
+|---|---|---|
+| gRPC | `tonic 0.12` + `tonic-build` | tokio ベース async |
+| Protobuf | `prost 0.13` + `prost-types` | well-known types 含む |
+| Protoc 供給 | `protoc-bin-vendored 3` | build-dependency |
+| async ランタイム | `tokio 1` | rt-multi-thread |
+| 音声 I/O | `cpal`（予定） | WASAPI/ALSA/CoreAudio |
+| ロックフリーキュー | `rtrb`（予定） | SPSC、RT-safe |
+| FFT | `realfft` + `rustfft`（予定） | partitioned convolution |
+| 数値 | `nalgebra`（予定） | VBAP の幾何計算 |
+| SOFA 読込 | `netcdf`（予定） | HRIR ファイル読込 |
+| 設定 | `serde` + `toml`（予定） | プリセット定義 |
+| ロギング | `tracing` + `tracing-subscriber` | RTスレッド外のみ |
+| GUI（後期） | `egui` + `eframe`（予定） | シーン鳥瞰図・計器 |
+
+## 7. フェーズ計画
+
+| # | フェーズ | 目的 / 成果物 |
+|---|---|---|
+| **0** | 足回り | ✅ Cargo ワークスペース、OSI vendoring、tonic-build 疎通、`cargo check` 緑 |
+| **1** | OSI 受信 | 両 gRPC ストリームに tokio で並行接続、初回 100 フレームを `tracing` ダンプ |
+| **2** | Scene 正規化 | `HostState { rpm, gear, throttle, brake, speed, accel, wheel_rates[4] }`、補間、時刻同期 |
+| **3** | cpal 疎通 | 48 kHz / buf=256 で 440 Hz サイン再生、xrun 検出ログ |
+| **4** | 点火パルス合成 | I4 プリセットで idle〜レッドゾーンまで RPM スイープ、パラメータ直指定 |
+| **5** | 排気管共鳴＋吸気＋メカノイズ | 並列 BP + コムフィルタ、吸気ノイズ、バルブ HF |
+| **6** | OSI→音源駆動 | `HostVehicleData.engine_rpm` で Phase 5 を鳴らす |
+| **7** | キャビン伝達関数 | パラメトリック EQ + 短残響 + 構造伝搬 Dry ミックス |
+| **8** | HRTF バイノーラル | SOFA HRIR ロード、partitioned convolution、正面固定で単一音源畳込み |
+| **9** | 4 輪ロードノイズ | フィルタードノイズ + タイヤキャビティ共鳴、各輪を別位置で空間化 |
+| **10** | 風切り音 | 速度² レベル、スペクトル重心遷移、LF バフェッティング |
+| **11** | プリセット切替 | I4 / I6 / V6 / V8xp / V8fp / Flat6 / EV、TOML 定義 |
+| **12** | GUI | egui でシーン鳥瞰図、RPM メーター、スペクトル、プリセット選択 UI |
+| **後続** | VBAP マルチ ch | 8.1ch 実機利用可能時点で |
+| **後続** | 他車・環境音 | `GroundTruth.moving_object[]` 連動、SFX 資産管理 |
+
+## 8. 開発環境
+
+- Rust 1.82+ (stable)
+- Windows の場合: MSVC toolchain (`x86_64-pc-windows-msvc`) + VS Build Tools (C++ workload)
+- protoc 不要（`protoc-bin-vendored` が自動解決）
+- git
+
+### ビルド
+
+```bash
+cargo check                   # 型検査（全クレート）
+cargo check -p osi-client     # 単一クレート
+cargo build --release
+cargo run -p app              # Phase 2 以降
+```
+
+## 9. ライセンス
+
+- 本プロジェクト: TBD
+- OSI (vendored): MPL-2.0 — [third_party/osi/LICENSE](../third_party/osi/LICENSE)
+
+## 10. 現状サマリ
+
+**完了**
+- Phase 0（2026-04-12）: Rust 1.94.1 (MSVC) 導入、OSI v3.7.0 vendoring、`osi-client` crate で tonic-build + protoc-bin-vendored による proto 生成疎通、`cargo check` 緑
+
+**次**
+- Phase 1: gRPC 両ストリーム並行購読の実装

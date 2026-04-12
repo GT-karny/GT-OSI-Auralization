@@ -1,0 +1,33 @@
+# OSI Acoustic Scene Simulator
+
+ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` / `HostVehicleData` ストリームを gRPC で受信し、リアルタイムに車内音響シーンを合成するクライアントアプリケーション。
+
+エンジン / モーター音、ロードノイズ、風切り音、他車環境音を、車両の実状態に追従して合成し、ヘッドホン向けバイノーラル (HRTF) あるいはマルチチャンネルスピーカー (VBAP) へ出力する。
+
+## ドキュメント
+
+- [設計ドキュメント](docs/design.md) — アーキテクチャ、DSP設計、フェーズ計画
+
+## ステータス
+
+- [x] Phase 0 — 足回り（Cargoワークスペース、OSI vendoring、tonic-build疎通）
+- [ ] Phase 1 — OSI gRPCストリーム受信
+- [ ] Phase 2 〜
+
+## 開発環境
+
+- Rust 1.82+ (stable, Windows は MSVC toolchain)
+- `protoc` 不要（`protoc-bin-vendored` crate で自動解決）
+- OSI v3.7.0 は `third_party/osi/` に vendored
+
+## ビルド
+
+```bash
+cargo check
+cargo build --release
+```
+
+## ライセンス
+
+- 本プロジェクト: TBD
+- OSI (vendored): MPL-2.0 — [third_party/osi/LICENSE](third_party/osi/LICENSE)
