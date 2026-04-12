@@ -4,6 +4,7 @@ members = [
     "crates/osi-client",
     "crates/scene",
     "crates/audio-engine",
+    "crates/powertrain",
     "crates/app",
 ]
 

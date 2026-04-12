@@ -1,0 +1,128 @@
+//! Phase 4 standalone ICE synth sanity-check binary.
+//!
+//! Drives the Phase 4 [`powertrain::IceAdditiveSynth`] through
+//! [`audio_engine::AudioEngine::start`] and plays either a constant RPM
+//! or a triangle-wave sweep (idle ↔ redline) on the default output
+//! device. Used to audition the pulse-train exhaust model without any
+//! gRPC involvement.
+//!
+//! Usage:
+//! ```text
+//! cargo run -p app --bin ice_test -- --rpm 2500 --seconds 4
+//! cargo run -p app --bin ice_test -- --sweep --sweep-period 6 --seconds 12
+//! ```
+
+use anyhow::Result;
+use audio_engine::AudioEngine;
+use clap::Parser;
+use powertrain::{IceAdditiveSynth, IceConfig};
+use std::time::Duration;
+use tracing::info;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ice-test",
+    about = "Phase 4 ICE pulse-train synthesis sanity check"
+)]
+struct Args {
+    /// Fixed RPM (ignored if --sweep is set).
+    #[arg(long, default_value_t = 1500.0)]
+    rpm: f32,
+
+    /// Triangle-sweep mode: RPM ramps idle_rpm ↔ redline_rpm.
+    #[arg(long, default_value_t = false)]
+    sweep: bool,
+
+    /// Triangle sweep period in seconds (full idle → redline → idle).
+    #[arg(long, default_value_t = 6.0)]
+    sweep_period: f32,
+
+    /// Total playback duration in seconds.
+    #[arg(long, default_value_t = 4.0)]
+    seconds: f32,
+
+    /// Output gain multiplier applied on top of the preset's own gain.
+    #[arg(long, default_value_t = 1.0)]
+    gain: f32,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_target(true)
+        .compact()
+        .init();
+
+    let args = Args::parse();
+    info!(
+        rpm = args.rpm,
+        sweep = args.sweep,
+        sweep_period = args.sweep_period,
+        seconds = args.seconds,
+        gain = args.gain,
+        "starting ice test"
+    );
+
+    let mode_rpm = args.rpm;
+    let sweep = args.sweep;
+    let sweep_period = args.sweep_period.max(0.1);
+    let user_gain = args.gain.max(0.0);
+
+    let engine = AudioEngine::start(move |cfg| {
+        let preset = IceConfig::i4_na();
+        let idle = preset.idle_rpm;
+        let redline = preset.redline_rpm;
+        let mut synth = IceAdditiveSynth::new(preset, cfg.sample_rate as f32);
+        let inv_sr = 1.0 / cfg.sample_rate as f32;
+        let mut t_sec = 0.0_f32;
+
+        move || {
+            let rpm = if sweep {
+                let phase = (t_sec % sweep_period) / sweep_period;
+                let tri = 1.0 - (2.0 * phase - 1.0).abs();
+                idle + (redline - idle) * tri
+            } else {
+                mode_rpm
+            };
+            t_sec += inv_sr;
+            synth.tick(rpm) * user_gain
+        }
+    })?;
+
+    let r = engine.resolved();
+    info!(
+        target: "audio",
+        sample_rate = r.sample_rate,
+        channels = r.channels,
+        buffer_frames_requested = r.buffer_frames,
+        "output stream running"
+    );
+
+    std::thread::sleep(Duration::from_secs_f32(args.seconds));
+
+    let callbacks = engine.callbacks();
+    let samples_out = engine.samples_out();
+    let observed_frames = engine.observed_frames_per_callback();
+    let errors = engine.errors();
+
+    info!(
+        target: "audio",
+        callbacks,
+        samples_out,
+        observed_frames_per_callback = observed_frames,
+        errors,
+        "ice test complete"
+    );
+
+    if errors > 0 {
+        anyhow::bail!("{errors} stream error(s) reported during playback");
+    }
+    if callbacks == 0 {
+        anyhow::bail!("audio callback never fired; the output stream never started");
+    }
+
+    Ok(())
+}

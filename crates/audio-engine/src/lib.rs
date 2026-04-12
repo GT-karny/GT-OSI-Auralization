@@ -1,16 +1,17 @@
 //! Real-time audio output engine.
 //!
-//! Phase 3 scope: open the default output device via `cpal`, negotiate an
-//! f32 configuration close to 48 kHz / 256-sample buffers, and stream a
-//! sine tone through the audio callback.
+//! Opens the default output device via `cpal`, negotiates an f32 stream
+//! near 48 kHz / 256-sample buffers, and dispatches a caller-provided
+//! sample generator on the RT audio thread.
 //!
 //! # Real-time discipline
 //!
 //! The data callback must remain RT-safe: no allocation, no locking, no
-//! syscalls, no tracing, no panics. All diagnostics flow through
-//! [`std::sync::atomic`] counters sampled by the caller, or through the
-//! cpal error callback which only fires on backend errors (outside the
-//! hot path).
+//! syscalls, no tracing, no panics. Per-sample generation is delegated to
+//! a user closure, which must honour the same rules. All diagnostics flow
+//! through [`std::sync::atomic`] counters sampled by the caller, or
+//! through the cpal error callback which only fires on backend errors
+//! (outside the hot path).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -44,7 +45,7 @@ struct SharedStats {
     observed_frames_per_callback: AtomicU32,
 }
 
-/// Phase-accumulating sine oscillator used by the Phase 3 test tone.
+/// Phase-accumulating sine oscillator used by [`AudioEngine::start_sine`].
 struct SineOsc {
     phase: f32,
     phase_inc: f32,
@@ -69,7 +70,8 @@ impl SineOsc {
     }
 }
 
-/// An opened cpal output stream that produces a sine tone until dropped.
+/// An opened cpal output stream driven by a caller-supplied mono sample
+/// generator. Streams audio until the engine is dropped.
 pub struct AudioEngine {
     _stream: Stream,
     resolved: ResolvedConfig,
@@ -77,12 +79,20 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Open the default output device and start streaming a sine wave.
+    /// Open the default output device and stream audio from `make_generator`.
     ///
-    /// `amplitude` is clamped to `[0.0, 1.0]`. A sensible starting value
-    /// is around `0.25` (about −12 dBFS) so the test tone does not
-    /// destroy ears on headphones.
-    pub fn start_sine(freq_hz: f32, amplitude: f32) -> Result<Self> {
+    /// The factory runs once on the caller thread **after** the audio
+    /// configuration has been negotiated, so the generator can precompute
+    /// sample-rate-dependent coefficients (e.g. filter poles, oscillator
+    /// phase increments) using the real [`ResolvedConfig`]. The returned
+    /// closure is then moved into the RT audio callback and invoked once
+    /// per output frame to produce a mono sample, which is broadcast
+    /// across all output channels.
+    pub fn start<F, G>(make_generator: F) -> Result<Self>
+    where
+        F: FnOnce(ResolvedConfig) -> G,
+        G: FnMut() -> f32 + Send + 'static,
+    {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -98,7 +108,7 @@ impl AudioEngine {
         if supported_range.is_empty() {
             anyhow::bail!(
                 "device {device_name:?} has no f32 output configurations; \
-                 Phase 3 currently only supports f32 output"
+                 currently only f32 output is supported"
             );
         }
 
@@ -148,14 +158,13 @@ impl AudioEngine {
             sample_rate = resolved.sample_rate,
             channels = resolved.channels,
             buffer_frames_requested,
-            freq_hz,
-            amplitude,
             "opening output stream"
         );
 
+        // Build the generator now that the config is known.
+        let mut generator = make_generator(resolved);
+
         let stats = Arc::new(SharedStats::default());
-        let mut osc = SineOsc::new(freq_hz, sample_rate);
-        let amp = amplitude.clamp(0.0, 1.0);
         let stats_cb = Arc::clone(&stats);
         let stats_err = Arc::clone(&stats);
         let channels_usize = channels as usize;
@@ -164,10 +173,10 @@ impl AudioEngine {
             .build_output_stream(
                 &config,
                 move |out: &mut [f32], _info| {
-                    // RT-safe hot path: per-frame sine render, no allocation.
+                    // RT-safe hot path: per-frame generator tick, no allocation.
                     let frames = out.len() / channels_usize;
                     for frame_idx in 0..frames {
-                        let s = osc.tick() * amp;
+                        let s = generator();
                         let base = frame_idx * channels_usize;
                         for ch in 0..channels_usize {
                             out[base + ch] = s;
@@ -198,6 +207,18 @@ impl AudioEngine {
         })
     }
 
+    /// Convenience helper that streams a constant-frequency sine tone.
+    ///
+    /// `amplitude` is clamped to `[0.0, 1.0]`. A sensible starting value is
+    /// around `0.25` (about −12 dBFS).
+    pub fn start_sine(freq_hz: f32, amplitude: f32) -> Result<Self> {
+        Self::start(move |cfg| {
+            let mut osc = SineOsc::new(freq_hz, cfg.sample_rate);
+            let amp = amplitude.clamp(0.0, 1.0);
+            move || osc.tick() * amp
+        })
+    }
+
     pub fn resolved(&self) -> ResolvedConfig {
         self.resolved
     }
@@ -217,9 +238,9 @@ impl AudioEngine {
         self.stats.errors.load(Ordering::Relaxed)
     }
 
-    /// Frames observed in the most recent data callback. 0 until the
-    /// first callback has fired. Lets the caller learn the effective
-    /// buffer size even when the device reported `Unknown`.
+    /// Frames observed in the most recent data callback. 0 until the first
+    /// callback has fired. Lets the caller learn the effective buffer size
+    /// even when the device reported `Unknown`.
     pub fn observed_frames_per_callback(&self) -> u32 {
         self.stats.observed_frames_per_callback.load(Ordering::Relaxed)
     }
