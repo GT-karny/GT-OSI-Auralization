@@ -17,7 +17,8 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` / `HostVehicleData
 - [x] Phase 4 — 点火パルス合成（`powertrain` crate、I4 additive synth、`ice_test` バイナリで idle〜redline スイープ実機確認済）
 - [x] Phase 5 — 排気管共鳴＋吸気＋メカノイズ（feedback comb + RBJ 並列 BP formants + rpm 駆動 LP 吸気ノイズ + HP メカノイズ）
 - [x] Phase 6 — OSI→音源駆動（`osi-acoustic` バイナリで esmini の実時間 RPM を `Arc<AtomicU32>` 経由で audio スレッドへ、20ms tau の 1-pole 平滑で実機エンジン音を鳴らす）
-- [ ] Phase 7 〜
+- [x] Phase 7 — キャビン伝達関数（`cabin` crate、parametric EQ + 4-line FDN reverb + 構造伝搬 dry mix、`osi-acoustic --no-cabin` で A/B 可能）
+- [ ] Phase 8 〜
 
 ## 開発環境
 
