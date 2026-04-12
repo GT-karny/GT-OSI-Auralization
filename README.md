@@ -18,7 +18,9 @@ ASAM OSI (Open Simulation Interface) v3.7.0 の `GroundTruth` / `HostVehicleData
 - [x] Phase 5 — 排気管共鳴＋吸気＋メカノイズ（feedback comb + RBJ 並列 BP formants + rpm 駆動 LP 吸気ノイズ + HP メカノイズ）
 - [x] Phase 6 — OSI→音源駆動（`osi-acoustic` バイナリで esmini の実時間 RPM を `Arc<AtomicU32>` 経由で audio スレッドへ、20ms tau の 1-pole 平滑で実機エンジン音を鳴らす）
 - [x] Phase 7 — キャビン伝達関数（`cabin` crate、parametric EQ + 4-line FDN reverb + 構造伝搬 dry mix、`osi-acoustic --no-cabin` で A/B 可能）
-- [ ] Phase 8 〜
+- [x] Phase 8a — 合成 HRTF binaural（`spatializer` crate、Woodworth ITD + 頭部シャドウ ILD + 1/r 減衰、`audio-engine` は stereo 対応、`spatial_test` で sweep demo、`osi-acoustic --no-spatial --engine-azimuth-deg` 付き）
+- [ ] Phase 8b — HUTUBS HRIR 実データ畳み込み
+- [ ] Phase 9 〜
 
 ## 開発環境
 
