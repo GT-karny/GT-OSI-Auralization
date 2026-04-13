@@ -65,6 +65,21 @@
 //! with each firing. Rationale and literature pointers are in
 //! `docs/investigations/engine-sound-realism-phase7b.md`.
 //!
+//! Phase 7c (DFCO / overrun crackle) — detects throttle-lift at high
+//! RPM via a one-pole smoothed-load follower (`smooth_load > 0.35 &&
+//! current load < 0.08 && rpm > dfco_rpm_threshold_norm × redline`)
+//! and enters a deceleration fuel-cutoff state. While in DFCO the
+//! pulse-primitive harmonic stack and the combustion pulse-burst
+//! voice are attenuated by a smoothed `dfco_harmonic_scale` gain
+//! (~0.20) representing the near-absence of combustion; meanwhile a
+//! parallel "crackle" voice fires Poisson-distributed short
+//! band-passed noise pops (~12 Hz average, ~1.5 ms each, band-passed
+//! at ~2.5 kHz) that reproduce the "burble on lift" cue that lean
+//! unburned fuel makes as it hits the hot exhaust. Intake,
+//! mechanical and road-noise voices are left untouched because they
+//! are independent of combustion. Rationale and literature refs in
+//! `docs/investigations/engine-sound-realism-phase7c.md`.
+//!
 //! # Real-time contract
 //!
 //! All allocation happens in [`IceAdditiveSynth::new`]. `tick` is a pure
@@ -224,13 +239,18 @@ impl XorShift32 {
     }
 
     #[inline]
-    fn next_white(&mut self) -> f32 {
+    fn next_u32(&mut self) -> u32 {
         let mut x = self.state;
         x ^= x << 13;
         x ^= x >> 17;
         x ^= x << 5;
         self.state = x;
-        (x as f32 / u32::MAX as f32) * 2.0 - 1.0
+        x
+    }
+
+    #[inline]
+    fn next_white(&mut self) -> f32 {
+        (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0
     }
 }
 
@@ -501,6 +521,40 @@ pub struct IceConfig {
     /// ~0.15 is subtle and tasteful, ~0.30 is overtly growly.
     pub waveshaper_asymmetry: f32,
 
+    // ---- Phase 7c: DFCO / overrun cue ----
+    /// Minimum RPM — as a fraction of `redline_rpm` — at which DFCO
+    /// can be entered. Below this, deceleration fuel cutoff is
+    /// physically unlikely (engine would stall or surge) so the
+    /// synth ignores it even if the load signal dips. Typical 0.45.
+    pub dfco_rpm_threshold_norm: f32,
+    /// Gain applied to the pulse-primitive harmonic stack and the
+    /// combustion pulse-burst voice while in DFCO. Represents the
+    /// near-total absence of combustion — real engines still radiate
+    /// some pumping noise, so typical values are 0.15–0.30 rather
+    /// than 0.0.
+    pub dfco_harmonic_scale: f32,
+
+    // ---- Phase 7c: crackle / overrun pop voice ----
+    /// Crackle bandpass centre frequency (Hz). Real decel-pop energy
+    /// peaks in the 2–3 kHz region where the lean unburned-fuel
+    /// pulse ignites in the hot exhaust. Typical 2500.
+    pub crackle_center_hz: f32,
+    /// Q of the crackle bandpass. Typical 2.0–3.5. Higher Q gives a
+    /// more tonal "crack", lower Q gives a broader "paff".
+    pub crackle_q: f32,
+    /// Exponential decay time constant of a single crackle pop, in
+    /// seconds. Slightly longer than the combustion pulse burst so
+    /// individual pops remain distinct. Typical 0.002 s.
+    pub crackle_tau_s: f32,
+    /// Average rate (Hz) of crackle pops while in DFCO. Modelled as
+    /// a Poisson process via the pop trigger RNG. Typical 10–15 Hz.
+    pub crackle_rate_hz: f32,
+    /// Peak level of a single crackle pop. Typical 0.30–0.45. Pops
+    /// stack through the pulse burst BP and are summed into the
+    /// body signal after the exhaust chain, so keep this in the
+    /// same amplitude ballpark as `pulse_burst_mix`.
+    pub crackle_level: f32,
+
     /// Final output gain applied after the soft clipper.
     pub output_gain: f32,
 }
@@ -625,6 +679,27 @@ impl IceConfig {
             // Mildly asymmetric final clipper: positive half is
             // compressed 15 % harder, producing even harmonics.
             waveshaper_asymmetry: 0.15,
+            // DFCO engages above ~45% of redline (3150 rpm for this
+            // preset). Below that threshold a throttle lift is more
+            // likely to be parking or gentle rolling than an
+            // overrun event, so we suppress the cue.
+            dfco_rpm_threshold_norm: 0.45,
+            // 20% residual harmonic level during DFCO — pumping
+            // noise and some unburned-mixture contribution, but
+            // clearly quieter than on-throttle combustion.
+            dfco_harmonic_scale: 0.20,
+            // Crackle voice tuned for a "lean pop" character: BP
+            // centred at 2.5 kHz where unburned-fuel deflagration
+            // in the exhaust has its spectral peak, Q=2.5 for a
+            // tonal "pock" rather than a broad whoosh, τ=2 ms so
+            // each pop is clearly discrete, ~12 pops/s on average
+            // for a noticeably "burbly" DFCO that still lets the
+            // listener track individual events.
+            crackle_center_hz: 2500.0,
+            crackle_q: 2.5,
+            crackle_tau_s: 0.002,
+            crackle_rate_hz: 12.0,
+            crackle_level: 0.35,
             // Raised from the old 0.40 to compensate for the lower
             // pre-`tanh` harmonic amplitudes above. At an internal
             // peak of ~1.9 (harmonic stack + envelope 2.0 + noise
@@ -716,7 +791,68 @@ pub struct IceAdditiveSynth {
     combustion_rng: XorShift32,
     combustion_bp: Biquad,
     combustion_env: AttackReleaseEnv,
+
+    // ---- Phase 7c: DFCO / overrun state ------------------------
+    /// One-pole smoothed recent-load follower used as the "recent
+    /// throttle history" signal for the DFCO detector.
+    load_smooth: f32,
+    /// Per-sample IIR coefficient for `load_smooth`.
+    load_smooth_alpha: f32,
+    /// Smoothed multiplier applied to the harmonic stack and the
+    /// pulse-burst voice. Tracks 1.0 normally and `dfco_harmonic_scale`
+    /// while in DFCO; the smoothing prevents a click at each state
+    /// transition.
+    dfco_gain_smooth: f32,
+    /// Per-sample IIR coefficient for `dfco_gain_smooth`.
+    dfco_gain_smooth_alpha: f32,
+    /// Current DFCO state, cached across the sample callback so that
+    /// tests and diagnostics can inspect it. Also the gate for the
+    /// crackle Poisson trigger.
+    in_dfco: bool,
+    /// Pre-computed Poisson divisor for the crackle trigger:
+    /// `(sample_rate / crackle_rate_hz) as u32`. Each sample the
+    /// crackle RNG picks a 32-bit word; if `word % crackle_divisor
+    /// == 0` a new pop is armed.
+    crackle_divisor: u32,
+    /// Decay coefficient for the crackle pop envelope.
+    crackle_decay_coef: f32,
+    /// Current crackle envelope state. Re-armed to 1.0 on each
+    /// Poisson trigger, decays toward 0 with `crackle_decay_coef`.
+    crackle_env: f32,
+    /// Bandpass centred on `cfg.crackle_center_hz`.
+    crackle_bp: Biquad,
+    /// RNG shared between the Poisson trigger and the crackle BP
+    /// input noise. Splitting them is unnecessary — the two uses
+    /// are decorrelated by the filter dynamics and the modulo.
+    crackle_rng: XorShift32,
 }
+
+// ---- Phase 7c internal constants ----
+// Thresholds and time constants for the DFCO detector that do not
+// belong in `IceConfig` because they are not per-preset tunable —
+// they characterise the *detector*, not the engine. Exposing them
+// as config fields would just add noise to the API surface.
+/// Time constant of the recent-load follower. 500 ms is long
+/// enough to remember the last couple of seconds of load without
+/// being fooled by transient throttle blips during normal driving.
+const DFCO_LOAD_SMOOTH_TAU_S: f32 = 0.5;
+/// Threshold on `load_smooth` above which the driver is considered
+/// to have recently been on the throttle. Checked on the rising
+/// edge of DFCO entry only — once engaged, DFCO is sticky.
+const DFCO_SMOOTH_ENTER_THRESHOLD: f32 = 0.35;
+/// Threshold on the *instantaneous* load below which the driver
+/// is considered to have just lifted. Checked on rising-edge
+/// entry only.
+const DFCO_LOAD_ENTER_THRESHOLD: f32 = 0.08;
+/// Threshold on the instantaneous load at which a DFCO state
+/// *exits* back to normal combustion — the driver has put the
+/// throttle back on. Hysteresis with `DFCO_LOAD_ENTER_THRESHOLD`
+/// prevents chattering when the pedal wobbles around 0.
+const DFCO_LOAD_RESUME_THRESHOLD: f32 = 0.15;
+/// Time constant for smoothing the DFCO gain step — fast enough
+/// (40 ms) that the cut feels responsive, slow enough that no
+/// audible click happens at the transition.
+const DFCO_GAIN_SMOOTH_TAU_S: f32 = 0.04;
 
 impl IceAdditiveSynth {
     pub fn new(cfg: IceConfig, sample_rate: f32) -> Self {
@@ -768,6 +904,22 @@ impl IceAdditiveSynth {
         let pulse_burst_decay_coef = (-1.0 / pulse_burst_tau_samples).exp();
         let pulse_burst_bp =
             Biquad::bandpass_0db(cfg.pulse_burst_center_hz, cfg.pulse_burst_q, sample_rate);
+
+        // ---- Phase 7c: DFCO + crackle init ----
+        let alpha_from = |tau_s: f32| {
+            let tau_samples = (tau_s * sample_rate).max(1.0);
+            1.0 - (-1.0 / tau_samples).exp()
+        };
+        let load_smooth_alpha = alpha_from(DFCO_LOAD_SMOOTH_TAU_S);
+        let dfco_gain_smooth_alpha = alpha_from(DFCO_GAIN_SMOOTH_TAU_S);
+        let crackle_tau_samples = (cfg.crackle_tau_s * sample_rate).max(1.0);
+        let crackle_decay_coef = (-1.0 / crackle_tau_samples).exp();
+        let crackle_bp = Biquad::bandpass_0db(cfg.crackle_center_hz, cfg.crackle_q, sample_rate);
+        // Poisson divisor: samples between pops on average. At
+        // `crackle_rate_hz = 12` and 48 kHz this is 4000, which is
+        // well inside `u32`. Clamped to ≥1 so zero-rate configs do
+        // not divide-by-zero in the modulo.
+        let crackle_divisor = ((sample_rate / cfg.crackle_rate_hz.max(0.1)) as u32).max(1);
 
         let n_cyl = (cfg.cylinders as usize).clamp(1, MAX_CYLINDERS);
 
@@ -825,6 +977,16 @@ impl IceAdditiveSynth {
             combustion_rng: XorShift32::new(0xC0FF_EE5E),
             combustion_bp,
             combustion_env,
+            load_smooth: 0.0,
+            load_smooth_alpha,
+            dfco_gain_smooth: 1.0,
+            dfco_gain_smooth_alpha,
+            in_dfco: false,
+            crackle_divisor,
+            crackle_decay_coef,
+            crackle_env: 0.0,
+            crackle_bp,
+            crackle_rng: XorShift32::new(0xCA4B_1E77),
         }
     }
 
@@ -850,6 +1012,37 @@ impl IceAdditiveSynth {
             return 0.0;
         }
         let load = load.clamp(0.0, 1.0);
+
+        // ---- Phase 7c: DFCO / overrun detection ----------------
+        // Track a recent-load follower (slow one-pole IIR). DFCO is
+        // a sticky rising-edge state machine: enter when the
+        // follower remembers we were recently on the throttle AND
+        // the current load has dropped into the enter band AND
+        // rpm is in the cutoff window; exit only when the driver
+        // re-applies meaningful throttle or rpm drops out of the
+        // window. Hysteresis between ENTER and RESUME thresholds
+        // keeps the state clean through pedal noise.
+        self.load_smooth += self.load_smooth_alpha * (load - self.load_smooth);
+        let rpm_norm_redline = rpm / self.cfg.redline_rpm.max(1.0);
+        let rpm_in_range = rpm_norm_redline > self.cfg.dfco_rpm_threshold_norm;
+        if self.in_dfco {
+            if load > DFCO_LOAD_RESUME_THRESHOLD || !rpm_in_range {
+                self.in_dfco = false;
+            }
+        } else if self.load_smooth > DFCO_SMOOTH_ENTER_THRESHOLD
+            && load < DFCO_LOAD_ENTER_THRESHOLD
+            && rpm_in_range
+        {
+            self.in_dfco = true;
+        }
+        let dfco_gain_target = if self.in_dfco {
+            self.cfg.dfco_harmonic_scale
+        } else {
+            1.0
+        };
+        self.dfco_gain_smooth +=
+            self.dfco_gain_smooth_alpha * (dfco_gain_target - self.dfco_gain_smooth);
+        let dfco_gain = self.dfco_gain_smooth;
 
         // ---- Phase 7b pressure-release pulse over f_fire --------
         // A single phase accumulator drives the pulse primitive so
@@ -952,10 +1145,13 @@ impl IceAdditiveSynth {
         let level = self.cfg.harmonic_level_floor + (1.0 - self.cfg.harmonic_level_floor) * load;
         // Final gating: the closed-form envelope, the cylinder's
         // persistent bias (phase 7a), its per-cycle amplitude jitter,
-        // and the load-level floor. `cyl_amp_mult` is small (±6%)
-        // and `cyl_bias` is small (±3%) — they perturb the otherwise
-        // deterministic pulse without washing it out.
-        harmonic_sum *= level * self.cyl_amp_mult[firing_cyl] * self.cyl_bias[firing_cyl] * e_phase;
+        // the load-level floor, and the Phase 7c DFCO gain smoother.
+        // During DFCO `dfco_gain` drops toward `dfco_harmonic_scale`
+        // (~0.20) so the pulse primitive goes near-silent, which is
+        // physically correct — there is no combustion during fuel
+        // cutoff.
+        harmonic_sum *=
+            level * self.cyl_amp_mult[firing_cyl] * self.cyl_bias[firing_cyl] * e_phase * dfco_gain;
 
         // ---- Exhaust: feedback comb → parallel formant bank ----
         let comb_out = self.exhaust_comb.process(harmonic_sum);
@@ -987,12 +1183,35 @@ impl IceAdditiveSynth {
         for &e in self.cyl_pulse_env[..n_cyl].iter() {
             burst_env_sum += e;
         }
-        let burst = burst_bp * burst_env_sum * self.cfg.pulse_burst_mix * (0.30 + 0.70 * load);
+        // DFCO gain applies to the combustion pulse burst for the
+        // same reason it applies to the harmonic stack — the "pop"
+        // of each cylinder firing is combustion-driven, so it
+        // vanishes in fuel cutoff.
+        let burst =
+            burst_bp * burst_env_sum * self.cfg.pulse_burst_mix * (0.30 + 0.70 * load) * dfco_gain;
         let pulse_decay = self.pulse_burst_decay_coef;
         for e in self.cyl_pulse_env[..n_cyl].iter_mut() {
             *e *= pulse_decay;
         }
         body += burst;
+
+        // Phase 7c crackle voice. A parallel band-passed noise
+        // source gated by an exponentially-decaying envelope. While
+        // in DFCO a Poisson trigger (integer modulo on the crackle
+        // RNG) re-arms the envelope at an average rate of
+        // `crackle_rate_hz`; outside DFCO no re-arms happen so the
+        // voice is silent as soon as the last pop decays. Added to
+        // `body` *after* the exhaust chain so the comb does not
+        // smear the impulsive envelope, exactly like the pulse
+        // burst above.
+        if self.in_dfco && self.crackle_rng.next_u32() % self.crackle_divisor == 0 {
+            self.crackle_env = 1.0;
+        }
+        let crackle_noise = self.crackle_rng.next_white();
+        let crackle_bp_out = self.crackle_bp.process(crackle_noise);
+        let crackle = crackle_bp_out * self.crackle_env * self.cfg.crackle_level;
+        self.crackle_env *= self.crackle_decay_coef;
+        body += crackle;
 
         // ---- Normalized engine-speed scaling for noise voices ----
         let span = (self.cfg.redline_rpm - self.cfg.idle_rpm).max(1.0);
@@ -1066,6 +1285,14 @@ mod tests {
         assert!(cfg.pulse_lambda_idle > 0.0 && cfg.pulse_lambda_wot > 0.0);
         assert!(cfg.cyl_bias_depth > 0.0 && cfg.cyl_bias_depth < 0.2);
         assert!(cfg.half_order_amplitudes.len() >= 3);
+        // Phase 7c DFCO + crackle sanity.
+        assert!(cfg.dfco_rpm_threshold_norm > 0.0 && cfg.dfco_rpm_threshold_norm < 1.0);
+        assert!(cfg.dfco_harmonic_scale > 0.0 && cfg.dfco_harmonic_scale < 0.5);
+        assert!(cfg.crackle_center_hz > 1000.0 && cfg.crackle_center_hz < 5000.0);
+        assert!(cfg.crackle_q > 0.5);
+        assert!(cfg.crackle_tau_s > 0.0 && cfg.crackle_tau_s < 0.01);
+        assert!(cfg.crackle_rate_hz > 1.0 && cfg.crackle_rate_hz < 60.0);
+        assert!(cfg.crackle_level > 0.0);
         assert!(cfg.pulse_burst_mix > 0.0);
         assert!(cfg.pulse_burst_tau_s > 0.0 && cfg.pulse_burst_tau_s < 0.005);
         assert!(cfg.waveshaper_asymmetry >= 0.0 && cfg.waveshaper_asymmetry <= 0.5);
@@ -1896,6 +2123,144 @@ mod tests {
                 "synth produced silence for n_cyl={n_cyl}: max_abs={max_abs:.4}"
             );
         }
+    }
+
+    #[test]
+    fn dfco_suppresses_harmonic_stack_after_throttle_lift_at_high_rpm() {
+        // Phase 7c: driving at high rpm with WOT for a while and
+        // then lifting to zero load should trip the DFCO detector,
+        // which drops `dfco_gain` to `dfco_harmonic_scale` (~0.20)
+        // with a ~40 ms smoother. Isolate everything that is not
+        // combustion-driven so the RMS drop is entirely attributable
+        // to the DFCO gain: kill intake, mech, combustion and
+        // crackle voices. Measure RMS on the harmonic-stack + burst
+        // signal before and after the lift.
+        let mut cfg = IceConfig::i4_na();
+        cfg.intake_mix = 0.0;
+        cfg.mech_mix = 0.0;
+        cfg.combustion_noise_mix = 0.0;
+        cfg.crackle_level = 0.0;
+        let mut synth = IceAdditiveSynth::new(cfg, SR);
+
+        // 5000 rpm / WOT for 1 s — driver is accelerating hard, so
+        // the load-smoother converges to 1.0 and DFCO is gated off.
+        let rpm = 5000.0;
+        let warmup = SR as usize;
+        for _ in 0..warmup {
+            synth.tick(rpm, WOT);
+        }
+
+        // Sample the on-throttle RMS (last 0.25 s of warmup in a
+        // fresh buffer so the comb filter is fully settled).
+        let on_samples: Vec<f32> = (0..(SR as usize / 4))
+            .map(|_| synth.tick(rpm, WOT))
+            .collect();
+        let on_rms = signal_rms(&on_samples);
+
+        // Now lift the throttle to zero. Give the DFCO gain
+        // smoother a full 0.3 s to settle (~7 τ) before measuring.
+        for _ in 0..(SR as usize * 3 / 10) {
+            synth.tick(rpm, 0.0);
+        }
+        assert!(
+            synth.in_dfco,
+            "DFCO should have engaged after sustained throttle lift"
+        );
+        let dfco_samples: Vec<f32> = (0..(SR as usize / 4))
+            .map(|_| synth.tick(rpm, 0.0))
+            .collect();
+        let dfco_rms = signal_rms(&dfco_samples);
+
+        // With `dfco_harmonic_scale = 0.20` the harmonic stack is
+        // attenuated by ~5×. The pulse burst and combustion voices
+        // are also gated. Accept any drop greater than 3× as
+        // evidence DFCO is actually doing something — headroom
+        // covers RMS contributions from the exhaust-comb tail and
+        // numerical noise.
+        assert!(
+            dfco_rms * 3.0 < on_rms,
+            "DFCO should drop harmonic RMS ≥3×: on={on_rms:.4} dfco={dfco_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn dfco_does_not_trigger_below_rpm_threshold() {
+        // Phase 7c: lifting the throttle at idle must NOT trigger
+        // DFCO, even if the load smoother was recently high. With
+        // `dfco_rpm_threshold_norm = 0.45` and `redline = 7000`,
+        // anything below ~3150 rpm is outside the DFCO window.
+        // Run the synth at 1500 rpm (well below threshold) with
+        // the same WOT-then-lift pattern and assert `in_dfco`
+        // never becomes true.
+        let mut cfg = IceConfig::i4_na();
+        cfg.intake_mix = 0.0;
+        cfg.mech_mix = 0.0;
+        cfg.combustion_noise_mix = 0.0;
+        cfg.crackle_level = 0.0;
+        let mut synth = IceAdditiveSynth::new(cfg, SR);
+
+        for _ in 0..SR as usize {
+            synth.tick(1500.0, WOT);
+        }
+        for _ in 0..SR as usize {
+            synth.tick(1500.0, 0.0);
+            assert!(
+                !synth.in_dfco,
+                "DFCO should not trigger below the rpm threshold"
+            );
+        }
+    }
+
+    #[test]
+    fn crackle_adds_upper_band_energy_during_dfco() {
+        // Phase 7c: the crackle voice fires short band-passed noise
+        // pops only during DFCO. The pulse primitive at WOT is
+        // already broadband (its sharp `E(φ)` envelope carries
+        // content well above 2 kHz), so comparing "on-throttle vs
+        // overrun" does not isolate the crackle — DFCO attenuates
+        // the pulse and the pulse's 2.5 kHz residue dominates
+        // whatever the crackle adds. Instead, compare *DFCO with
+        // crackle* vs *DFCO with crackle disabled*: identical
+        // state, identical attenuation of the pulse, only the
+        // crackle voice differs. The 2.5 kHz band-energy difference
+        // is then the pure crackle contribution.
+        let mut base = IceConfig::i4_na();
+        base.intake_mix = 0.0;
+        base.mech_mix = 0.0;
+        base.combustion_noise_mix = 0.0;
+        base.pulse_burst_mix = 0.0;
+        base.exhaust_wet = 0.0;
+        base.crackle_rate_hz = 20.0;
+
+        let mut with_crackle = base.clone();
+        with_crackle.crackle_level = 0.5;
+        let mut without_crackle = base.clone();
+        without_crackle.crackle_level = 0.0;
+
+        let rpm = 5000.0;
+
+        let measure_dfco_band = |cfg: IceConfig| -> f64 {
+            let mut s = IceAdditiveSynth::new(cfg, SR);
+            // Warm up on WOT so the load-smoother saturates.
+            for _ in 0..(SR as usize / 2) {
+                s.tick(rpm, WOT);
+            }
+            // Lift and let DFCO engage + crackle settle.
+            for _ in 0..(SR as usize * 3 / 10) {
+                s.tick(rpm, 0.0);
+            }
+            assert!(s.in_dfco, "DFCO should have engaged");
+            let buf: Vec<f32> = (0..SR as usize).map(|_| s.tick(rpm, 0.0)).collect();
+            band_energy(&buf, Biquad::bandpass_0db(2500.0, 3.0, SR))
+        };
+
+        let energy_with = measure_dfco_band(with_crackle);
+        let energy_without = measure_dfco_band(without_crackle);
+
+        assert!(
+            energy_with > energy_without * 1.5,
+            "crackle should lift 2.5 kHz band during DFCO: with={energy_with:.4} without={energy_without:.4}"
+        );
     }
 
     #[test]
