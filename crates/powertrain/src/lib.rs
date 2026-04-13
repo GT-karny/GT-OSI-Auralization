@@ -684,10 +684,17 @@ impl IceConfig {
             // likely to be parking or gentle rolling than an
             // overrun event, so we suppress the cue.
             dfco_rpm_threshold_norm: 0.45,
-            // 20% residual harmonic level during DFCO — pumping
-            // noise and some unburned-mixture contribution, but
-            // clearly quieter than on-throttle combustion.
-            dfco_harmonic_scale: 0.20,
+            // Revised after audio A/B: the original 0.20 anchor was
+            // too aggressive. Physically the DFCO harmonic-stack
+            // residue is ~30–40% of WOT (exhaust blowdown from
+            // compressed air + structure-borne vibration at the
+            // firing rate), and perceptually the removal of
+            // combustion masking lets intake and mechanical
+            // content come forward — so the audible level of
+            // everything *else* also rises relative to WOT. 0.50
+            // keeps the character clearly different while
+            // avoiding the "engine almost stopped" feel.
+            dfco_harmonic_scale: 0.50,
             // Crackle voice tuned for a "lean pop" character: BP
             // centred at 2.5 kHz where unburned-fuel deflagration
             // in the exhaust has its spectral peak, Q=2.5 for a
@@ -1231,19 +1238,34 @@ impl IceAdditiveSynth {
         let span = (self.cfg.redline_rpm - self.cfg.idle_rpm).max(1.0);
         let rpm_norm = ((rpm - self.cfg.idle_rpm) / span).clamp(0.0, 1.0);
 
-        // Intake: pink-noise LP, swept with RPM and reined in off-throttle.
+        // Intake: pink-noise LP, swept with RPM and reined in
+        // off-throttle. Phase 7c: during DFCO the closed throttle
+        // creates maximum manifold vacuum, so the induction / air
+        // column noise is at least as loud as on-throttle — not
+        // reduced. Crossfade the load-scaling factor toward 1.0
+        // while `dfco_crossfade` is high so the "shooshhh" stays
+        // audible during overrun.
         let intake_pink = self.intake_pink.next();
         let intake_lp = self.intake_lpf.process(intake_pink);
+        let intake_load_factor_normal = 0.35 + 0.65 * load;
+        let intake_load_factor =
+            intake_load_factor_normal * (1.0 - dfco_crossfade) + 1.0 * dfco_crossfade;
         let intake_level =
-            self.cfg.intake_mix * (0.20 + 0.80 * rpm_norm.sqrt()) * (0.35 + 0.65 * load);
+            self.cfg.intake_mix * (0.20 + 0.80 * rpm_norm.sqrt()) * intake_load_factor;
         let intake = intake_lp * intake_level;
 
         // Mechanical / valvetrain: HP white noise, strongly weighted
         // toward high RPM where tick/clatter dominates. Mostly
         // load-independent — valvetrain clatter keeps whirring.
+        // Phase 7c masking-release compensation: on-throttle
+        // combustion masks a lot of this band, so when combustion
+        // is cut the mech layer perceptually comes forward even
+        // though its physical level is unchanged. Boost by ~30%
+        // during DFCO to simulate the release from masking.
         let mech_white = self.mech_rng.next_white();
         let mech_hp = self.mech_hpf.process(mech_white);
-        let mech_level = self.cfg.mech_mix * (0.10 + 0.90 * rpm_norm * rpm_norm);
+        let mech_dfco_boost = 1.0 + 0.3 * dfco_crossfade;
+        let mech_level = self.cfg.mech_mix * (0.10 + 0.90 * rpm_norm * rpm_norm) * mech_dfco_boost;
         let mech = mech_hp * mech_level;
 
         // Combustion roar: band-passed white noise gated by an
@@ -1301,7 +1323,7 @@ mod tests {
         assert!(cfg.half_order_amplitudes.len() >= 3);
         // Phase 7c DFCO + crackle sanity.
         assert!(cfg.dfco_rpm_threshold_norm > 0.0 && cfg.dfco_rpm_threshold_norm < 1.0);
-        assert!(cfg.dfco_harmonic_scale > 0.0 && cfg.dfco_harmonic_scale < 0.5);
+        assert!(cfg.dfco_harmonic_scale > 0.0 && cfg.dfco_harmonic_scale < 1.0);
         assert!(cfg.crackle_center_hz > 1000.0 && cfg.crackle_center_hz < 5000.0);
         assert!(cfg.crackle_q > 0.5);
         assert!(cfg.crackle_tau_s > 0.0 && cfg.crackle_tau_s < 0.01);
@@ -2143,12 +2165,13 @@ mod tests {
     fn dfco_suppresses_harmonic_stack_after_throttle_lift_at_high_rpm() {
         // Phase 7c: driving at high rpm with WOT for a while and
         // then lifting to zero load should trip the DFCO detector,
-        // which drops `dfco_gain` to `dfco_harmonic_scale` (~0.20)
-        // with a ~40 ms smoother. Isolate everything that is not
-        // combustion-driven so the RMS drop is entirely attributable
-        // to the DFCO gain: kill intake, mech, combustion and
-        // crackle voices. Measure RMS on the harmonic-stack + burst
-        // signal before and after the lift.
+        // which crossfades the harmonic-stack level toward
+        // `dfco_harmonic_scale` with a ~40 ms smoother. Isolate
+        // everything that is not combustion-driven so the RMS
+        // drop is entirely attributable to the DFCO crossfade:
+        // kill intake, mech, combustion and crackle voices.
+        // Measure RMS on the harmonic-stack + burst signal before
+        // and after the lift.
         let mut cfg = IceConfig::i4_na();
         cfg.intake_mix = 0.0;
         cfg.mech_mix = 0.0;
@@ -2185,15 +2208,16 @@ mod tests {
             .collect();
         let dfco_rms = signal_rms(&dfco_samples);
 
-        // With `dfco_harmonic_scale = 0.20` the harmonic stack is
-        // attenuated by ~5×. The pulse burst and combustion voices
-        // are also gated. Accept any drop greater than 3× as
-        // evidence DFCO is actually doing something — headroom
-        // covers RMS contributions from the exhaust-comb tail and
-        // numerical noise.
+        // With `dfco_harmonic_scale = 0.50` the harmonic stack is
+        // at roughly half of WOT during sustained DFCO. WOT adds a
+        // much sharper pulse envelope (α=7, β=1.2) and a tanh
+        // saturation lift on top, so the measured on/dfco RMS
+        // ratio ends up around 2.5–3×. Require ≥1.5× as a loose
+        // floor that verifies DFCO is still audibly quieter
+        // without pinning us to an over-aggressive cut.
         assert!(
-            dfco_rms * 3.0 < on_rms,
-            "DFCO should drop harmonic RMS ≥3×: on={on_rms:.4} dfco={dfco_rms:.4}"
+            dfco_rms * 1.5 < on_rms,
+            "DFCO should drop harmonic RMS ≥1.5×: on={on_rms:.4} dfco={dfco_rms:.4}"
         );
     }
 
@@ -2246,8 +2270,14 @@ mod tests {
         base.exhaust_wet = 0.0;
         base.crackle_rate_hz = 20.0;
 
+        // crackle_level bumped to 1.0 (vs the preset's 0.35) so the
+        // pop contribution is clearly above the Phase 7c DFCO
+        // harmonic-stack residue at 2.5 kHz. With
+        // `dfco_harmonic_scale = 0.50` the pulse primitive's
+        // high-frequency tail is louder than it was at 0.20, so a
+        // quiet crackle would be dwarfed by the pulse.
         let mut with_crackle = base.clone();
-        with_crackle.crackle_level = 0.5;
+        with_crackle.crackle_level = 1.0;
         let mut without_crackle = base.clone();
         without_crackle.crackle_level = 0.0;
 
@@ -2271,8 +2301,14 @@ mod tests {
         let energy_with = measure_dfco_band(with_crackle);
         let energy_without = measure_dfco_band(without_crackle);
 
+        // Threshold relaxed from the original 1.5× to 1.3× because
+        // the Phase 7c DFCO harmonic residue is now much louder
+        // (the scale bumped from 0.20 to 0.50), so the same
+        // crackle amplitude represents a smaller fractional
+        // contribution at 2.5 kHz. 1.3× is still clearly above
+        // the "crackle doing nothing" noise floor.
         assert!(
-            energy_with > energy_without * 1.5,
+            energy_with > energy_without * 1.3,
             "crackle should lift 2.5 kHz band during DFCO: with={energy_with:.4} without={energy_without:.4}"
         );
     }
