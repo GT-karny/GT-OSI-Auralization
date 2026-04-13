@@ -466,14 +466,24 @@ impl IceConfig {
             firing_env_floor: 0.55,
             firing_env_tau_s: 0.006,
             // Physical anchor: ~1.5 m exhaust pipe at ~350 m/s gives a
-            // fundamental near c/(2L) ≈ 117 Hz.
+            // fundamental near c/(2L) ≈ 117 Hz. Feedback held modest
+            // (0.55 → Q ≈ 2.2) so the comb rings for only ~5 ms after
+            // each firing — any longer and the residual ringing beats
+            // audibly with the sweeping harmonic stack.
             exhaust_fundamental_hz: 117.0,
-            exhaust_feedback: 0.72,
-            // A few cavity-style formants that sit above the comb fundamental.
+            exhaust_feedback: 0.55,
+            // Exhaust formants, broadened from an earlier Q=7/5/4
+            // set: the narrower band caused each formant to ring
+            // for ~40 ms, which beat audibly with the sweeping
+            // harmonic stack and produced the "ウネウネ" wawa
+            // artifact. Q=2.5/2.0/1.5 keeps the exhaust "cupped"
+            // colour while dropping the ringing time under ~5 ms
+            // so it dies before the next firing event can excite
+            // it from a noticeably different frequency.
             exhaust_formants: vec![
-                (180.0, 7.0, 0.35),
-                (340.0, 5.0, 0.22),
-                (700.0, 4.0, 0.12),
+                (180.0, 2.5, 0.35),
+                (340.0, 2.0, 0.22),
+                (700.0, 1.5, 0.12),
             ],
             exhaust_wet: 0.65,
             // Intake — pink-noise LP that swells with RPM and load.
