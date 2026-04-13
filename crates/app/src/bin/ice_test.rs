@@ -11,6 +11,14 @@
 //! cargo run -p app --bin ice_test -- --rpm 2500 --seconds 4
 //! cargo run -p app --bin ice_test -- --sweep --sweep-period 6 --seconds 12
 //! ```
+//!
+//! For Phase 7c DFCO / overrun auditioning:
+//! ```text
+//! cargo run -p app --bin ice_test --release -- \
+//!     --rpm 5000 --load 1.0 --lift-after-secs 3 --seconds 10
+//! ```
+//! holds WOT for 3 s then drops load to 0, which trips the DFCO state
+//! machine and makes the crackle voice audible.
 
 use anyhow::Result;
 use audio_engine::AudioEngine;
@@ -54,13 +62,20 @@ struct Args {
     /// `--load` instead of tracking the RPM ramp.
     #[arg(long, default_value_t = false)]
     fixed_load: bool,
+
+    /// If set, after this many seconds of playback the load is forced
+    /// to zero for the rest of the run. Simulates a clean throttle
+    /// lift, which is needed to trip the Phase 7c DFCO state machine
+    /// and hear the crackle voice. Typical usage:
+    /// `--rpm 5000 --load 1.0 --lift-after-secs 3 --seconds 10`.
+    #[arg(long)]
+    lift_after_secs: Option<f32>,
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(true)
         .compact()
@@ -84,6 +99,7 @@ fn main() -> Result<()> {
     let user_gain = args.gain.max(0.0);
     let fixed_load = args.load.clamp(0.0, 1.0);
     let fixed_load_mode = args.fixed_load || !args.sweep;
+    let lift_after_secs = args.lift_after_secs;
 
     let engine = AudioEngine::start(move |cfg| {
         let preset = IceConfig::i4_na();
@@ -105,7 +121,11 @@ fn main() -> Result<()> {
             } else {
                 mode_rpm
             };
-            let load = if fixed_load_mode { fixed_load } else { tri };
+            let base_load = if fixed_load_mode { fixed_load } else { tri };
+            let load = match lift_after_secs {
+                Some(t_lift) if t_sec >= t_lift => 0.0,
+                _ => base_load,
+            };
             t_sec += inv_sr;
             let s = synth.tick(rpm, load) * user_gain;
             (s, s)
