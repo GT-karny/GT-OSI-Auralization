@@ -22,12 +22,37 @@
 //! organ-like without per-cycle jitter, and that intake/combustion
 //! turbulence is 1/f, not white.
 //!
+//! Phase 7a (per-cylinder independence) — every cylinder carries its
+//! own firing envelope, pulse-burst envelope, cycle-to-cycle jitter
+//! RNG, and a persistent amplitude bias (manufacturing / injector /
+//! compression-ratio tolerance). The harmonic stack is still driven by
+//! a single firing phase so that its integer harmonics stay at
+//! `k × f_fire`, but it is gated by the *currently firing* cylinder's
+//! envelope and amp-mult — which means adjacent firings pull from
+//! independent jitter streams instead of sharing a single per-cycle
+//! perturbation. The pulse-burst layer is the sum of per-cylinder
+//! envelopes so adjacent bursts can overlap physically instead of
+//! stomping on each other. Together these break strict N-cylinder
+//! periodicity and introduce natural content at the engine-cycle rate
+//! (f_fire / N_cyl), which is what you hear in real idle recordings
+//! as the "loping" sub-harmonic. Rationale and literature refs in
+//! `docs/investigations/engine-sound-realism-phase7a.md`.
+//!
 //! # Real-time contract
 //!
 //! All allocation happens in [`IceAdditiveSynth::new`]. `tick` is a pure
 //! RT hot path: no `Vec` growth, no locking, no syscalls, no tracing.
+//! Per-cylinder state is kept on stack-allocated fixed-size arrays
+//! sized by [`MAX_CYLINDERS`], with `n_cyl` caching the active count.
 
 use std::f32::consts::TAU;
+
+/// Maximum number of cylinders the per-cylinder state arrays in
+/// [`IceAdditiveSynth`] can hold. Fixed at compile time so the whole
+/// synth remains allocation-free in `tick()`. Covers every production
+/// reciprocating engine layout up through V12; anything larger would
+/// need its own preset family anyway.
+pub const MAX_CYLINDERS: usize = 12;
 
 // =====================================================================
 // DSP primitives
@@ -328,6 +353,23 @@ pub struct IceConfig {
     /// each cycle. Typical 0.03–0.10.
     pub amp_jitter_depth: f32,
 
+    // ---- Phase 7a: persistent cylinder-to-cylinder variance ----
+    /// Persistent (not per-cycle) amplitude bias depth applied
+    /// independently to each cylinder at synth construction. Each
+    /// cylinder's firing envelope and pulse burst are multiplied by
+    /// `1 + r · cyl_bias_depth` where `r ∈ [-1, 1]` is drawn once per
+    /// cylinder. This models manufacturing tolerances (injector
+    /// flow, compression ratio, ring seal) that make one cylinder
+    /// systematically louder than its neighbours. Unlike the
+    /// per-cycle jitter above, this does not re-roll — the same
+    /// pattern of "strong" and "weak" cylinders persists across
+    /// every engine cycle, which is what introduces audible content
+    /// at the engine-cycle rate `f_fire / N_cyl` in real recordings.
+    /// Typical 0.02–0.05 for healthy production engines; 0.08+ for a
+    /// deliberately rough character. At `0.0` every cylinder is
+    /// identical and strict N-periodicity is preserved.
+    pub cyl_bias_depth: f32,
+
     // ---- Phase 6b: per-firing decay envelope ----
     /// Peak of the per-firing envelope that multiplies the harmonic
     /// stack. Each time the firing phase wraps, the envelope is
@@ -433,9 +475,7 @@ impl IceConfig {
             // at `firing_env_peak`. If these sum to much more than
             // ~1.2 the tanh flattens the pulse-train character we
             // worked so hard to introduce.
-            harmonic_amplitudes: vec![
-                0.36, 0.24, 0.18, 0.13, 0.10, 0.07, 0.05, 0.04, 0.03, 0.02,
-            ],
+            harmonic_amplitudes: vec![0.36, 0.24, 0.18, 0.13, 0.10, 0.07, 0.05, 0.04, 0.03, 0.02],
             // Sub-integer orders fill the 30–350 Hz body region
             // between the integer firing harmonics. For I4 the
             // loudest entry is the 1.5 order — this is the 3rd
@@ -453,6 +493,12 @@ impl IceConfig {
             // the firing pitch.
             freq_jitter_depth: 0.012,
             amp_jitter_depth: 0.06,
+            // ±3% persistent cylinder-to-cylinder bias lines up with
+            // typical production I4 injector flow / compression ratio
+            // tolerances and gives the "loping idle" sub-harmonic at
+            // f_fire / 4 = rpm / 120 Hz — ~6.7 Hz at 800 rpm, clearly
+            // audible as an AM-style slow modulation.
+            cyl_bias_depth: 0.03,
             // Pulse-train envelope: peak 2.0 → floor 0.55 over ~6 ms.
             // At 800 rpm idle (37.5 ms cycle) exp(-37.5/6) ≈ 0.002
             // so the envelope settles fully to the floor between
@@ -480,11 +526,7 @@ impl IceConfig {
             // colour while dropping the ringing time under ~5 ms
             // so it dies before the next firing event can excite
             // it from a noticeably different frequency.
-            exhaust_formants: vec![
-                (180.0, 2.5, 0.35),
-                (340.0, 2.0, 0.22),
-                (700.0, 1.5, 0.12),
-            ],
+            exhaust_formants: vec![(180.0, 2.5, 0.35), (340.0, 2.0, 0.22), (700.0, 1.5, 0.12)],
             exhaust_wet: 0.65,
             // Intake — pink-noise LP that swells with RPM and load.
             intake_cutoff_hz: 900.0,
@@ -531,26 +573,56 @@ impl IceConfig {
 
 /// Pulse-train-driven ICE additive synthesizer with exhaust, intake,
 /// mechanical, and load-tracked combustion noise voices.
+///
+/// Phase 7a: per-cylinder firing envelopes, pulse bursts, jitter RNGs,
+/// and persistent amplitude bias. A single firing phase still drives
+/// the integer-harmonic stack (keeping harmonics at `k × f_fire`), but
+/// it is gated by *whichever cylinder is currently in its firing
+/// window* — so adjacent firings pull amplitude/frequency perturbation
+/// from independent streams, and the sum of per-cylinder pulse-burst
+/// envelopes lets adjacent bursts overlap instead of stomping.
 pub struct IceAdditiveSynth {
     cfg: IceConfig,
     inv_sample_rate: f32,
 
     firing_phase: f32,
     total_firings: u64,
+    /// Number of cylinders in use, cached from `cfg.cylinders`. All
+    /// per-cylinder arrays are indexed `0..n_cyl`.
+    n_cyl: usize,
 
-    // Per-firing jitter — resampled on each firing-phase wrap and held
-    // constant until the next wrap. `cycle_freq_mult` scales the phase
-    // increment so the cycle is stretched/compressed slightly, and
-    // `cycle_amp_mult` scales the harmonic-stack amplitude.
-    jitter_rng: XorShift32,
-    cycle_freq_mult: f32,
-    cycle_amp_mult: f32,
+    // ---- Phase 7a: per-cylinder state ---------------------------
+    // Indexed in firing order (cyl 0 is the first to fire from a
+    // fresh state). Every array slot `0..n_cyl` is live; slots
+    // `n_cyl..MAX_CYLINDERS` hold benign default values and are
+    // never read inside `tick`.
+    //
+    // Per-cycle jitter — resampled when each cylinder's firing phase
+    // wraps, held constant until that cylinder fires again. The
+    // harmonic stack reads the *currently firing* cylinder's mults so
+    // successive firings in the same engine cycle draw from
+    // independent jitter streams.
+    cyl_freq_mult: [f32; MAX_CYLINDERS],
+    cyl_amp_mult: [f32; MAX_CYLINDERS],
+    // Per-firing exponential decay envelope for each cylinder: re-
+    // armed to `firing_env_peak · cyl_bias[i]` when that cylinder
+    // fires, decays toward `firing_env_floor · cyl_bias[i]`. All
+    // cylinders decay each sample; only the currently-firing cyl's
+    // state gates the harmonic stack.
+    cyl_firing_env: [f32; MAX_CYLINDERS],
+    // Per-firing pulse-burst envelope for each cylinder, re-armed to
+    // `cyl_bias[i]` when that cylinder fires. All cylinders' bursts
+    // are summed into the burst voice so adjacent-cylinder bursts can
+    // overlap the way real exhaust-port blowdowns do.
+    cyl_pulse_env: [f32; MAX_CYLINDERS],
+    // Persistent cylinder-to-cylinder amplitude bias, drawn once at
+    // `new()` time from `cfg.cyl_bias_depth`. Typically `1 ± 0.03`
+    // per cylinder.
+    cyl_bias: [f32; MAX_CYLINDERS],
+    // Independent jitter RNG per cylinder so successive firings'
+    // jitter is decorrelated.
+    cyl_rng: [XorShift32; MAX_CYLINDERS],
 
-    // Per-firing exponential decay envelope that multiplies the
-    // harmonic stack. Re-armed to `firing_env_peak` at each firing
-    // boundary, decays toward `firing_env_floor` with the precomputed
-    // per-sample `firing_env_decay_coef` (= exp(-1 / (tau * sr))).
-    firing_env: f32,
     firing_env_decay_coef: f32,
 
     // Sub-integer-order phase accumulator running at `f_fire / 2`.
@@ -559,10 +631,6 @@ pub struct IceAdditiveSynth {
     // rectified half-sine would have the wrong spectrum.
     half_phase: f32,
 
-    // Per-firing combustion-pulse burst: a band-passed noise source
-    // gated by a very fast exponential envelope that is re-armed to
-    // 1.0 at every firing boundary.
-    pulse_burst_env: f32,
     pulse_burst_decay_coef: f32,
     pulse_burst_rng: XorShift32,
     pulse_burst_bp: Biquad,
@@ -600,8 +668,11 @@ impl IceAdditiveSynth {
             cfg.combustion_noise_q,
             sample_rate,
         );
-        let combustion_env =
-            AttackReleaseEnv::new(cfg.combustion_attack_s, cfg.combustion_release_s, sample_rate);
+        let combustion_env = AttackReleaseEnv::new(
+            cfg.combustion_attack_s,
+            cfg.combustion_release_s,
+            sample_rate,
+        );
 
         // Per-sample decay coefficient for the firing envelope. Using
         // `exp(-1 / (tau_s * sr))` so the envelope reaches `1/e` of
@@ -616,24 +687,56 @@ impl IceAdditiveSynth {
         // Same pattern for the much faster per-firing pulse burst.
         let pulse_burst_tau_samples = (cfg.pulse_burst_tau_s * sample_rate).max(1.0);
         let pulse_burst_decay_coef = (-1.0 / pulse_burst_tau_samples).exp();
-        let pulse_burst_bp = Biquad::bandpass_0db(
-            cfg.pulse_burst_center_hz,
-            cfg.pulse_burst_q,
-            sample_rate,
-        );
+        let pulse_burst_bp =
+            Biquad::bandpass_0db(cfg.pulse_burst_center_hz, cfg.pulse_burst_q, sample_rate);
+
+        let n_cyl = (cfg.cylinders as usize).clamp(1, MAX_CYLINDERS);
+
+        // Draw persistent cylinder-to-cylinder amplitude biases from a
+        // dedicated RNG. The seed is fixed so a given (n_cyl, depth)
+        // pair always produces the same "personality" for reproducible
+        // tests and consistent preset character across runs.
+        let mut cyl_bias = [1.0_f32; MAX_CYLINDERS];
+        let mut bias_rng = XorShift32::new(0xB1A5_CAFE);
+        for slot in cyl_bias.iter_mut().take(n_cyl) {
+            let r = bias_rng.next_white();
+            *slot = 1.0 + r * cfg.cyl_bias_depth;
+        }
+
+        // Independent jitter RNG per cylinder. Each seed is derived
+        // from a fixed base mixed with the cylinder index so we get
+        // decorrelated streams without spending a real PRNG split.
+        let mut cyl_rng = [XorShift32::new(1); MAX_CYLINDERS];
+        for (i, rng) in cyl_rng.iter_mut().enumerate() {
+            // XOR with a golden-ratio constant derived index keeps
+            // the first few outputs well-spread even for small i.
+            *rng = XorShift32::new(0x7717_11CE ^ ((i as u32).wrapping_mul(0x9E37_79B9)));
+        }
+
+        // Per-cylinder envelope states: all cylinders start at the
+        // floor so the harmonic stack is not dead before the first
+        // firing. Cyl 0 is armed to peak so it "fires" on sample 0 —
+        // otherwise total_firings stays at zero until the first wrap
+        // and the synth takes a full firing period to come to life.
+        let mut cyl_firing_env = [cfg.firing_env_floor; MAX_CYLINDERS];
+        let mut cyl_pulse_env = [0.0_f32; MAX_CYLINDERS];
+        cyl_firing_env[0] = cfg.firing_env_peak * cyl_bias[0];
+        cyl_pulse_env[0] = cyl_bias[0];
 
         Self {
             cfg,
             inv_sample_rate: 1.0 / sample_rate,
             firing_phase: 0.0,
             total_firings: 0,
-            jitter_rng: XorShift32::new(0x7717_11CE),
-            cycle_freq_mult: 1.0,
-            cycle_amp_mult: 1.0,
-            firing_env: 0.0,
+            n_cyl,
+            cyl_freq_mult: [1.0; MAX_CYLINDERS],
+            cyl_amp_mult: [1.0; MAX_CYLINDERS],
+            cyl_firing_env,
+            cyl_pulse_env,
+            cyl_bias,
+            cyl_rng,
             firing_env_decay_coef,
             half_phase: 0.0,
-            pulse_burst_env: 0.0,
             pulse_burst_decay_coef,
             pulse_burst_rng: XorShift32::new(0x9A55_9A55),
             pulse_burst_bp,
@@ -672,23 +775,40 @@ impl IceAdditiveSynth {
         }
         let load = load.clamp(0.0, 1.0);
 
-        // ---- Harmonic stack over the firing frequency, with per-cycle jitter ----
+        // ---- Harmonic stack over the firing frequency -----------
+        // A single phase accumulator still drives the harmonic stack
+        // so that its integer harmonics land at `k × f_fire`. What
+        // changed in Phase 7a is that the phase increment uses the
+        // *currently firing* cylinder's freq-mult — successive
+        // firings pull from independent jitter streams.
+        let n_cyl = self.n_cyl;
         let f_fire = self.cfg.cylinders as f32 * rpm / 120.0;
-        let dp = TAU * f_fire * self.inv_sample_rate * self.cycle_freq_mult;
+        // The cylinder whose firing window we are currently in is the
+        // one whose re-arm was the most recent — i.e. total_firings
+        // has just been incremented into that slot. We compute
+        // `current_cyl` *before* advancing the phase so the freq/amp
+        // mults of the cylinder that fired last are the ones that
+        // stretch/scale its own firing window.
+        let current_cyl = (self.total_firings as usize) % n_cyl;
+        let dp = TAU * f_fire * self.inv_sample_rate * self.cyl_freq_mult[current_cyl];
         let mut phase = self.firing_phase + dp;
+        let mut firing_cyl = current_cyl;
         if phase >= TAU {
             phase -= TAU;
             self.total_firings += 1;
-            // Resample cycle jitter at each firing boundary.
-            let jf = self.jitter_rng.next_white();
-            self.cycle_freq_mult = 1.0 + jf * self.cfg.freq_jitter_depth;
-            let ja = self.jitter_rng.next_white();
-            self.cycle_amp_mult = 1.0 + ja * self.cfg.amp_jitter_depth;
-            // Re-arm the per-firing decay envelope to its peak so the
-            // next cycle opens with an impulsive burst.
-            self.firing_env = self.cfg.firing_env_peak;
-            // Re-arm the per-firing combustion-pulse burst envelope.
-            self.pulse_burst_env = 1.0;
+            // The next cylinder in firing order just fired. Re-roll
+            // its independent jitter stream and re-arm its envelopes
+            // to their peaks (scaled by the cylinder's persistent
+            // bias so a strong cylinder is consistently stronger).
+            let next_cyl = (self.total_firings as usize) % n_cyl;
+            let jf = self.cyl_rng[next_cyl].next_white();
+            self.cyl_freq_mult[next_cyl] = 1.0 + jf * self.cfg.freq_jitter_depth;
+            let ja = self.cyl_rng[next_cyl].next_white();
+            self.cyl_amp_mult[next_cyl] = 1.0 + ja * self.cfg.amp_jitter_depth;
+            let bias = self.cyl_bias[next_cyl];
+            self.cyl_firing_env[next_cyl] = self.cfg.firing_env_peak * bias;
+            self.cyl_pulse_env[next_cyl] = bias;
+            firing_cyl = next_cyl;
         }
         self.firing_phase = phase;
 
@@ -702,11 +822,19 @@ impl IceAdditiveSynth {
             self.half_phase -= TAU;
         }
 
-        // Decay the firing envelope toward its floor. This is a
-        // one-pole IIR of the form `y = floor + (y - floor) * coef`
-        // with the coefficient precomputed in `new`.
+        // Decay every cylinder's firing envelope toward its
+        // per-cylinder floor (the floor is scaled by `cyl_bias[i]`
+        // so a strong cylinder also sits on a slightly higher floor
+        // — preserves the strong/weak ratio even between firings).
+        // Only the `firing_cyl` slot gates the harmonic stack, but
+        // the other slots are still useful downstream for the
+        // pulse-burst sum.
         let env_floor = self.cfg.firing_env_floor;
-        self.firing_env = env_floor + (self.firing_env - env_floor) * self.firing_env_decay_coef;
+        let decay = self.firing_env_decay_coef;
+        for i in 0..n_cyl {
+            let floor_i = env_floor * self.cyl_bias[i];
+            self.cyl_firing_env[i] = floor_i + (self.cyl_firing_env[i] - floor_i) * decay;
+        }
 
         // Load-dependent per-harmonic tilt: at load=0, harmonic k is
         // multiplied by `brightness_floor^(k-1)`; at load=1 the tilt
@@ -735,7 +863,13 @@ impl IceAdditiveSynth {
         }
 
         let level = self.cfg.harmonic_level_floor + (1.0 - self.cfg.harmonic_level_floor) * load;
-        harmonic_sum *= level * self.cycle_amp_mult * self.firing_env;
+        // Gate by the *currently firing* cylinder's state. Using one
+        // cylinder's env/amp mult means adjacent firings in the same
+        // engine cycle (cyl 0, 1, 2, 3 for I4) each stamp the
+        // harmonic stack with their own independent perturbation,
+        // and the persistent `cyl_bias` built into the envelope peak
+        // carries through as a consistent loud/quiet pattern.
+        harmonic_sum *= level * self.cyl_amp_mult[firing_cyl] * self.cyl_firing_env[firing_cyl];
 
         // ---- Exhaust: feedback comb → parallel formant bank ----
         let comb_out = self.exhaust_comb.process(harmonic_sum);
@@ -752,17 +886,26 @@ impl IceAdditiveSynth {
         let mut body = harmonic_sum * (1.0 - wet) + exhaust_out * wet;
 
         // Per-firing combustion-pulse burst: band-passed white noise
-        // gated by a ~1.5 ms exponential envelope, scaled by load so
-        // off-throttle cylinders pop quieter. Added to `body` *after*
-        // the exhaust chain so the comb filter does not smear the
-        // impulsive envelope.
+        // gated by the *sum* of per-cylinder burst envelopes, so
+        // overlapping decays from neighbouring firings contribute
+        // physically instead of the single most-recent firing
+        // overwriting everything (as in Phase 6c's scalar env). At
+        // low rpm the sum is dominated by the just-fired cyl with
+        // the others sitting near zero; at high rpm adjacent tails
+        // overlap and the summed level rises naturally, which is
+        // why a real engine gets "harder" in the upper midband as
+        // it approaches redline.
         let burst_white = self.pulse_burst_rng.next_white();
         let burst_bp = self.pulse_burst_bp.process(burst_white);
-        let burst = burst_bp
-            * self.pulse_burst_env
-            * self.cfg.pulse_burst_mix
-            * (0.30 + 0.70 * load);
-        self.pulse_burst_env *= self.pulse_burst_decay_coef;
+        let mut burst_env_sum = 0.0_f32;
+        for &e in self.cyl_pulse_env[..n_cyl].iter() {
+            burst_env_sum += e;
+        }
+        let burst = burst_bp * burst_env_sum * self.cfg.pulse_burst_mix * (0.30 + 0.70 * load);
+        let pulse_decay = self.pulse_burst_decay_coef;
+        for e in self.cyl_pulse_env[..n_cyl].iter_mut() {
+            *e *= pulse_decay;
+        }
         body += burst;
 
         // ---- Normalized engine-speed scaling for noise voices ----
@@ -772,9 +915,8 @@ impl IceAdditiveSynth {
         // Intake: pink-noise LP, swept with RPM and reined in off-throttle.
         let intake_pink = self.intake_pink.next();
         let intake_lp = self.intake_lpf.process(intake_pink);
-        let intake_level = self.cfg.intake_mix
-            * (0.20 + 0.80 * rpm_norm.sqrt())
-            * (0.35 + 0.65 * load);
+        let intake_level =
+            self.cfg.intake_mix * (0.20 + 0.80 * rpm_norm.sqrt()) * (0.35 + 0.65 * load);
         let intake = intake_lp * intake_level;
 
         // Mechanical / valvetrain: HP white noise, strongly weighted
@@ -824,7 +966,9 @@ mod tests {
         assert!(cfg.freq_jitter_depth > 0.0 && cfg.freq_jitter_depth < 0.1);
         assert!(cfg.amp_jitter_depth > 0.0 && cfg.amp_jitter_depth < 0.3);
         assert!(cfg.combustion_noise_mix > 0.0);
-        assert!(cfg.combustion_attack_s > 0.0 && cfg.combustion_attack_s < cfg.combustion_release_s);
+        assert!(
+            cfg.combustion_attack_s > 0.0 && cfg.combustion_attack_s < cfg.combustion_release_s
+        );
         assert!(cfg.firing_env_peak > cfg.firing_env_floor);
         assert!(cfg.firing_env_floor > 0.0);
         assert!(cfg.firing_env_tau_s > 0.0 && cfg.firing_env_tau_s < 0.05);
@@ -869,7 +1013,10 @@ mod tests {
         }
         let fired = synth.total_firings() - before;
         let diff = (fired as i64 - 200).abs();
-        assert!(diff <= 2, "at 6000 rpm expected ~200 firings/s, got {fired}");
+        assert!(
+            diff <= 2,
+            "at 6000 rpm expected ~200 firings/s, got {fired}"
+        );
     }
 
     #[test]
@@ -1008,8 +1155,10 @@ mod tests {
 
         // Total output level should also rise, but by less than the
         // high-band does — i.e. the change really is spectral.
-        let rms_coast = (coast_buf.iter().map(|&s| (s * s) as f64).sum::<f64>() / samples as f64).sqrt();
-        let rms_wot = (wot_buf.iter().map(|&s| (s * s) as f64).sum::<f64>() / samples as f64).sqrt();
+        let rms_coast =
+            (coast_buf.iter().map(|&s| (s * s) as f64).sum::<f64>() / samples as f64).sqrt();
+        let rms_wot =
+            (wot_buf.iter().map(|&s| (s * s) as f64).sum::<f64>() / samples as f64).sqrt();
         assert!(
             rms_wot > rms_coast,
             "overall level should still grow with load: coast_rms={rms_coast:.4} wot_rms={rms_wot:.4}"
@@ -1021,8 +1170,7 @@ mod tests {
         // A throttle step from 0 to 1 must raise the combustion-noise
         // envelope past 60% within 50 ms. This locks in the "fast
         // attack" character that makes tip-in feel responsive.
-        let mut env =
-            AttackReleaseEnv::new(0.035, 0.28, SR);
+        let mut env = AttackReleaseEnv::new(0.035, 0.28, SR);
         let step_samples = (SR * 0.050) as usize;
         for _ in 0..step_samples {
             env.process(1.0);
@@ -1328,10 +1476,13 @@ mod tests {
         for _ in 0..warmup {
             synth.tick(rpm, WOT);
         }
-        let samples: Vec<f32> = (0..(SR * 0.5) as usize).map(|_| synth.tick(rpm, WOT)).collect();
+        let samples: Vec<f32> = (0..(SR * 0.5) as usize)
+            .map(|_| synth.tick(rpm, WOT))
+            .collect();
 
         let peak = samples.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
-        let avg_abs: f64 = samples.iter().map(|s| s.abs() as f64).sum::<f64>() / samples.len() as f64;
+        let avg_abs: f64 =
+            samples.iter().map(|s| s.abs() as f64).sum::<f64>() / samples.len() as f64;
         let p2a = peak as f64 / avg_abs.max(1e-9);
         assert!(
             p2a > 10.0,
@@ -1381,6 +1532,130 @@ mod tests {
             im += s as f64 * phase.sin() as f64;
         }
         ((re * re + im * im).sqrt()) / samples.len() as f64
+    }
+
+    /// Shared helper: zero every stochastic / effects voice so the
+    /// only dynamics left in the synth are the harmonic stack +
+    /// firing envelope. Used by the Phase 7a per-cylinder tests
+    /// below to isolate the effect of `cyl_bias_depth`.
+    fn silence_stochastic(cfg: &mut IceConfig) {
+        cfg.intake_mix = 0.0;
+        cfg.mech_mix = 0.0;
+        cfg.combustion_noise_mix = 0.0;
+        cfg.pulse_burst_mix = 0.0;
+        cfg.exhaust_wet = 0.0;
+        cfg.freq_jitter_depth = 0.0;
+        cfg.amp_jitter_depth = 0.0;
+        cfg.waveshaper_asymmetry = 0.0;
+        cfg.half_order_amplitudes = vec![];
+    }
+
+    fn diff_rms(a: &[f32], b: &[f32]) -> f64 {
+        let sum: f64 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| ((x - y) as f64).powi(2))
+            .sum();
+        (sum / a.len() as f64).sqrt()
+    }
+
+    fn signal_rms(v: &[f32]) -> f64 {
+        (v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn cyl_bias_creates_firing_to_firing_variation_with_engine_cycle_periodicity() {
+        // Phase 7a core claim: persistent cyl_bias_depth breaks
+        // strict firing-period periodicity (each cylinder has a
+        // different peak) but preserves engine-cycle periodicity
+        // (the 4-firing pattern repeats unchanged cycle after
+        // cycle). Together these produce audible content at
+        // f_engine = f_fire / N_cyl that was impossible under the
+        // pre-7a single-state scheme.
+        //
+        // At 2400 rpm I4: f_fire = 80 Hz, firing period = 600
+        // samples @ 48 kHz, engine cycle period = 4 firings =
+        // 2400 samples.
+        let mut biased_cfg = IceConfig::i4_na();
+        silence_stochastic(&mut biased_cfg);
+        biased_cfg.cyl_bias_depth = 0.08;
+
+        let mut flat_cfg = IceConfig::i4_na();
+        silence_stochastic(&mut flat_cfg);
+        flat_cfg.cyl_bias_depth = 0.0;
+
+        let rpm = 2400.0;
+        let fp = 600_usize;
+        let ec = 2400_usize;
+
+        let mut biased = IceAdditiveSynth::new(biased_cfg, SR);
+        let mut flat = IceAdditiveSynth::new(flat_cfg, SR);
+
+        // Warm up past any transient so we are measuring steady state.
+        for _ in 0..(SR as usize / 2) {
+            biased.tick(rpm, WOT);
+            flat.tick(rpm, WOT);
+        }
+
+        let biased_cycle_a: Vec<f32> = (0..ec).map(|_| biased.tick(rpm, WOT)).collect();
+        let biased_cycle_b: Vec<f32> = (0..ec).map(|_| biased.tick(rpm, WOT)).collect();
+        let flat_cycle: Vec<f32> = (0..ec).map(|_| flat.tick(rpm, WOT)).collect();
+
+        // 1) With persistent bias, consecutive engine cycles are
+        //    near-identical (the bias is drawn once and then frozen).
+        let cycle_to_cycle =
+            diff_rms(&biased_cycle_a, &biased_cycle_b) / signal_rms(&biased_cycle_a).max(1e-9);
+        assert!(
+            cycle_to_cycle < 0.10,
+            "biased engine cycles should repeat: diff_ratio={cycle_to_cycle:.4}"
+        );
+
+        // 2) Within one biased engine cycle, adjacent firing windows
+        //    are *not* identical — different cylinders, different
+        //    peak amplitudes.
+        let biased_fp1 = &biased_cycle_a[0..fp];
+        let biased_fp2 = &biased_cycle_a[fp..2 * fp];
+        let biased_firing_diff =
+            diff_rms(biased_fp1, biased_fp2) / signal_rms(biased_fp1).max(1e-9);
+
+        // 3) The flat reference (zero bias, zero jitter) preserves
+        //    strict firing-period periodicity.
+        let flat_fp1 = &flat_cycle[0..fp];
+        let flat_fp2 = &flat_cycle[fp..2 * fp];
+        let flat_firing_diff = diff_rms(flat_fp1, flat_fp2) / signal_rms(flat_fp1).max(1e-9);
+
+        assert!(
+            flat_firing_diff < 0.02,
+            "flat reference should be strictly firing-periodic: diff_ratio={flat_firing_diff:.4}"
+        );
+        assert!(
+            biased_firing_diff > flat_firing_diff * 3.0 && biased_firing_diff > 0.05,
+            "cyl bias failed to break firing-period periodicity: biased={biased_firing_diff:.4} flat={flat_firing_diff:.4}"
+        );
+    }
+
+    #[test]
+    fn new_handles_unusual_cylinder_counts_safely() {
+        // The per-cylinder arrays are sized by MAX_CYLINDERS; make
+        // sure the synth clamps unusual `cylinders` values into
+        // `[1, MAX_CYLINDERS]` at construction and still produces
+        // audible, finite output for a V12 and for a monocyl.
+        for n_cyl in [1_u8, 3, 6, 8, 12] {
+            let mut cfg = IceConfig::i4_na();
+            cfg.cylinders = n_cyl;
+            let mut synth = IceAdditiveSynth::new(cfg, SR);
+            assert_eq!(synth.n_cyl, (n_cyl as usize).clamp(1, MAX_CYLINDERS));
+            let mut max_abs = 0.0_f32;
+            for _ in 0..(SR as usize / 4) {
+                let s = synth.tick(3000.0, WOT);
+                assert!(s.is_finite(), "non-finite sample for n_cyl={n_cyl}");
+                max_abs = max_abs.max(s.abs());
+            }
+            assert!(
+                max_abs > 0.05,
+                "synth produced silence for n_cyl={n_cyl}: max_abs={max_abs:.4}"
+            );
+        }
     }
 
     #[test]
