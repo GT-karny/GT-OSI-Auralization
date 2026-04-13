@@ -165,6 +165,39 @@
 //! Rationale and literature pass in
 //! `docs/investigations/engine-sound-2l-heft.md`.
 //!
+//! Phase 7f (modern direct-injection character pass) — user feedback
+//! after Phase 7e landed the 2 L heft was "it sounds like an OLD
+//! 2 L NA I4". Phase 7e's `pulse_alpha_wot = 5.5` and 1.5 ms pulse
+//! burst tail gave a soft, port-injected-era combustion feel; modern
+//! gasoline direct-injection (GDI) engines of the same displacement
+//! (Mazda Skyactiv-G, Toyota Dynamic Force, VW FSI) radiate a
+//! perceptibly different character: sharper combustion onset from
+//! higher compression ratio + stratified-ish fuel distribution,
+//! tighter per-firing articulation as blowdown gradient steepens,
+//! and a characteristic high-frequency "tick" at each firing from
+//! the solenoid / piezo injector body + valve seat resonance.
+//!
+//! Phase 7f therefore:
+//!
+//!   1. raises `pulse_alpha_wot` 5.5 → 6.5 so the WOT leading-edge
+//!      rise time shortens from ~0.78 ms to ~0.66 ms at redline —
+//!      sharper than Phase 7e, still softer than the pre-7d 0.61 ms
+//!      that had triggered the "motorcycle" complaint;
+//!   2. tightens `pulse_burst_tau_s` 1.5 ms → 0.8 ms so each
+//!      per-firing blowdown pop is clearly distinct rather than
+//!      smearing into its successor at mid / high rpm;
+//!   3. adds a new **injector click** voice — a short (0.5 ms)
+//!      per-firing band-passed noise blip at 3500 Hz Q = 4.5,
+//!      load-scaled and DFCO-gated, that reproduces the
+//!      solenoid-click cue which most clearly distinguishes a
+//!      modern GDI from an older PFI engine of the same size.
+//!
+//! Phase 7e's body resonator bank, exhaust cavity Q, pink ground
+//! bed, and waveshaper asymmetry are **all retained unchanged** —
+//! Phase 7f adds modernity on top of the heft rather than trading
+//! it away. Rationale and per-knob reasoning in
+//! `docs/investigations/engine-sound-modern-di-character.md`.
+//!
 //! # Real-time contract
 //!
 //! All allocation happens in [`IceAdditiveSynth::new`]. `tick` is a pure
@@ -597,6 +630,31 @@ pub struct IceConfig {
     /// off-throttle cylinders pop quieter.
     pub pulse_burst_mix: f32,
 
+    // ---- Phase 7f: modern direct-injection injector click voice ----
+    /// Centre frequency of the injector click bandpass (Hz). Real
+    /// piezo / solenoid GDI injectors fire against a 200–350 bar
+    /// rail and produce a short mechanical click at each firing;
+    /// the structural radiation peaks in the 3–4 kHz region where
+    /// the injector body + valve seat resonance sits. This is the
+    /// "カチカチ" cue that immediately distinguishes a modern
+    /// direct-injection 2 L NA from an older port-injected engine
+    /// of the same displacement. Typical 3000–4500 Hz.
+    pub injector_click_center_hz: f32,
+    /// Q of the click bandpass. Higher Q → more pitched / "peaky"
+    /// click (solenoid body resonance); lower Q → broader
+    /// mechanical clatter. Typical 3.0–6.0.
+    pub injector_click_q: f32,
+    /// Exponential decay time constant of one click, in seconds.
+    /// Real injector clicks are 0.3–0.8 ms; shorter than the
+    /// combustion pulse burst because the valve actuation event
+    /// itself is fast. Typical 0.0004–0.0008.
+    pub injector_click_tau_s: f32,
+    /// Peak mix level of the click voice. Scaled by load (light at
+    /// coast, full at WOT because rail pressure tracks demand) and
+    /// fully gated to zero during DFCO (no fuel → no injector
+    /// event). Typical 0.08–0.18.
+    pub injector_click_mix: f32,
+
     // ---- Phase 6c: asymmetric final soft clipper ----
     /// Asymmetry of the final soft-clipper, in `[0.0, 0.5]`. At `0.0`
     /// the clipper is pure symmetric `tanh`. Higher values compress
@@ -733,17 +791,22 @@ impl IceConfig {
             // lift from load alone, on top of the `harmonic_level_
             // floor`→1.0 level ramp above.
             pulse_alpha_idle: 4.0,
-            // Phase 7d: lowered from 7.0 to 5.5. At redline 7000 rpm
-            // an I4 firing period is 4.3 ms and α = 7 gave a ~0.6 ms
-            // rise time, which reads to the ear as a sharp transient
-            // "crack" and inflates Zwicker sharpness / Aures-Fastl
-            // sportiness in the direction of a motorcycle. α = 5.5
-            // gives a ~0.8 ms rise time at redline — still visibly
-            // sharper than idle (α = 4) but closer to the structurally
-            // softer pressure-rise rate of a large-displacement engine
-            // (Dörfler PTR paper reports displacement-matched presets
-            // converge to smaller α values).
-            pulse_alpha_wot: 5.5,
+            // Phase 7f (modern DI character): bumped 5.5 → 6.5 to
+            // sharpen the WOT leading edge back toward a modern
+            // high-compression direct-injection pressure-rise rate.
+            // Phase 7d had dropped α from the original 7.0 to 5.5
+            // to kill the motorcycle "crack"; that worked but the
+            // result read as "昔の 2L NA 直 4" — old port-injected
+            // softer combustion. Modern 2 L DI NA (Mazda Skyactiv-G,
+            // Toyota Dynamic Force, VW FSI) have a ~1 bar/°CA
+            // faster pressure rise thanks to stratified spray +
+            // 11–13:1 compression, which translates to a noticeably
+            // sharper acoustic attack. α = 6.5 gives a ~0.66 ms
+            // rise time at redline (vs 0.78 ms at 5.5, 0.61 ms at
+            // the original 7.0) — splitting the difference so the
+            // motorcycle-band hard transient is still tamed but
+            // the engine no longer sounds lazy at WOT.
+            pulse_alpha_wot: 6.5,
             pulse_beta_idle: 2.0,
             pulse_beta_wot: 1.2,
             // Phase-bend ν < 1 compresses the early part of φ so
@@ -843,8 +906,36 @@ impl IceConfig {
             // carrying the sportiness cue.
             pulse_burst_center_hz: 900.0,
             pulse_burst_q: 1.6,
-            pulse_burst_tau_s: 0.0015,
+            // Phase 7f: tightened 1.5 ms → 0.8 ms. A longer burst
+            // tail smears consecutive firings together, which reads
+            // as "soft" / "old" blowdown character; modern DI
+            // engines radiate a much tighter per-firing pop because
+            // the exhaust valve opens later (after the Atkinson-ish
+            // late intake close) and the blowdown gradient is
+            // steeper. τ = 0.8 ms is short enough that at redline
+            // (firing period 4.3 ms at 7000 rpm) each burst is
+            // cleanly distinct from the next, giving a crisper
+            // "articulation" per firing.
+            pulse_burst_tau_s: 0.0008,
             pulse_burst_mix: 0.22,
+            // Phase 7f modern DI injector click. 3500 Hz is the
+            // mean structural-radiation peak reported for common
+            // GDI solenoid injectors (Mazda, Bosch HDEV-series,
+            // Continental DI3); Q = 4.5 gives a "pitched" rather
+            // than "clattery" character, matching the distinctive
+            // perceived timbre of a modern 2 L DI at idle. τ =
+            // 0.5 ms is short enough that at redline (firing
+            // period 4.3 ms) each click is isolated from the next;
+            // at idle (firing interval 37 ms) the click is heard
+            // as a discrete event per cylinder, which is the
+            // "カチカチ" cue a modern DI produces with the hood
+            // open. Mix = 0.14 is conservative — audible as
+            // character without being the loudest voice in the
+            // stack. Load-scaled and DFCO-gated inside tick().
+            injector_click_center_hz: 3500.0,
+            injector_click_q: 4.5,
+            injector_click_tau_s: 0.0005,
+            injector_click_mix: 0.14,
             // Phase 7e: asymmetry bumped 0.15 → 0.25. Even-order
             // tanh distortion adds 2 f / 4 f / 6 f content that is
             // psychoacoustically "warm" / "chesty" — the same
@@ -1007,6 +1098,16 @@ pub struct IceAdditiveSynth {
     pulse_burst_rng: XorShift32,
     pulse_burst_bp: Biquad,
 
+    // ---- Phase 7f: injector click voice state ----
+    // Scalar per-firing envelope is adequate: at redline 7000 rpm
+    // the I4 firing period is 4.3 ms and `injector_click_tau_s =
+    // 0.5 ms` decays to <1% inside 2.5 ms, so successive firings
+    // never overlap. No per-cylinder array needed.
+    injector_click_env: f32,
+    injector_click_decay_coef: f32,
+    injector_click_bp: Biquad,
+    injector_click_rng: XorShift32,
+
     exhaust_comb: FeedbackComb,
     exhaust_formants: Vec<Biquad>,
 
@@ -1160,6 +1261,18 @@ impl IceAdditiveSynth {
         let pulse_burst_bp =
             Biquad::bandpass_0db(cfg.pulse_burst_center_hz, cfg.pulse_burst_q, sample_rate);
 
+        // Phase 7f injector click: same pattern as pulse burst but
+        // with a higher centre frequency, a narrower Q (so the
+        // click reads as "pitched tap" not "broad clatter"), and a
+        // much shorter τ so every click is a discrete event.
+        let injector_click_tau_samples = (cfg.injector_click_tau_s * sample_rate).max(1.0);
+        let injector_click_decay_coef = (-1.0 / injector_click_tau_samples).exp();
+        let injector_click_bp = Biquad::bandpass_0db(
+            cfg.injector_click_center_hz,
+            cfg.injector_click_q,
+            sample_rate,
+        );
+
         // ---- Phase 7c: DFCO + crackle init ----
         let alpha_from = |tau_s: f32| {
             let tau_samples = (tau_s * sample_rate).max(1.0);
@@ -1223,6 +1336,10 @@ impl IceAdditiveSynth {
             pulse_burst_decay_coef,
             pulse_burst_rng: XorShift32::new(0x9A55_9A55),
             pulse_burst_bp,
+            injector_click_env: 0.0,
+            injector_click_decay_coef,
+            injector_click_bp,
+            injector_click_rng: XorShift32::new(0x1C17_3CC5),
             exhaust_comb,
             exhaust_formants,
             body_resonators,
@@ -1328,6 +1445,12 @@ impl IceAdditiveSynth {
             let ja = self.cyl_rng[next_cyl].next_white();
             self.cyl_amp_mult[next_cyl] = 1.0 + ja * self.cfg.amp_jitter_depth;
             self.cyl_pulse_env[next_cyl] = self.cyl_bias[next_cyl];
+            // Phase 7f: re-arm the injector click envelope on every
+            // firing boundary. Multiplying by `cyl_bias[next_cyl]`
+            // gives each cylinder its own click loudness — real
+            // injectors have flow-rate tolerances that translate
+            // into small per-cylinder click-level variations.
+            self.injector_click_env = self.cyl_bias[next_cyl];
             firing_cyl = next_cyl;
         }
         self.firing_phase = phase;
@@ -1495,6 +1618,32 @@ impl IceAdditiveSynth {
         }
         body += burst;
 
+        // ---- Phase 7f injector click --------------------------
+        // Band-passed white noise gated by the per-firing click
+        // envelope (re-armed at every firing wrap above). The
+        // envelope is scalar because τ = 0.5 ms decays to <1%
+        // inside 2.5 ms — well under even the redline firing
+        // interval (4.3 ms @ 7000 rpm) — so no per-cylinder array
+        // is needed.
+        //
+        // Load scaling: `(0.15 + 0.85 × load)` means off-throttle
+        // produces a ~15% click (rail pressure is still nonzero
+        // at idle) and WOT produces the full click. DFCO gating:
+        // the click is fully muted by `(1.0 - dfco_crossfade)`
+        // because a real engine cuts fuel during DFCO → no
+        // injector events at all, not just attenuated ones.
+        let click_white = self.injector_click_rng.next_white();
+        let click_bp_out = self.injector_click_bp.process(click_white);
+        let click_load_factor = 0.15 + 0.85 * load;
+        let click_dfco_gate = 1.0 - dfco_crossfade;
+        let click = click_bp_out
+            * self.injector_click_env
+            * self.cfg.injector_click_mix
+            * click_load_factor
+            * click_dfco_gate;
+        self.injector_click_env *= self.injector_click_decay_coef;
+        body += click;
+
         // Phase 7c crackle voice. A parallel band-passed noise
         // source gated by an exponentially-decaying envelope. While
         // in DFCO a Poisson trigger (integer modulo on the crackle
@@ -1624,6 +1773,11 @@ mod tests {
         assert!(cfg.pulse_burst_mix > 0.0);
         assert!(cfg.pulse_burst_tau_s > 0.0 && cfg.pulse_burst_tau_s < 0.005);
         assert!(cfg.waveshaper_asymmetry >= 0.0 && cfg.waveshaper_asymmetry <= 0.5);
+        // Phase 7f injector click sanity.
+        assert!(cfg.injector_click_center_hz > 2000.0 && cfg.injector_click_center_hz < 6000.0);
+        assert!(cfg.injector_click_q > 1.0 && cfg.injector_click_q < 15.0);
+        assert!(cfg.injector_click_tau_s > 0.0 && cfg.injector_click_tau_s < 0.003);
+        assert!(cfg.injector_click_mix > 0.0 && cfg.injector_click_mix < 0.5);
     }
 
     #[test]
@@ -1859,6 +2013,11 @@ mod tests {
             // firing jitter. Kill the pink excitation so the
             // no-jitter reference is purely deterministic.
             cfg.body_pink_excite_mix = 0.0;
+            // Phase 7f: the injector click voice is band-passed
+            // white noise with its own RNG, so it is also a
+            // stochastic source that must be silenced to keep
+            // the no-jitter reference strictly periodic.
+            cfg.injector_click_mix = 0.0;
         };
 
         let mut with_cfg = IceConfig::i4_na();
@@ -2216,6 +2375,9 @@ mod tests {
         // stochastic source that must also be silenced for the
         // per-cylinder determinism assumed by these tests.
         cfg.body_pink_excite_mix = 0.0;
+        // Phase 7f: the injector click voice is another band-
+        // passed white-noise source; silence it here too.
+        cfg.injector_click_mix = 0.0;
     }
 
     fn diff_rms(a: &[f32], b: &[f32]) -> f64 {
