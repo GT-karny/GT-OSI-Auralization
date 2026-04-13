@@ -15,6 +15,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use audio_engine::AudioEngine;
@@ -318,8 +319,7 @@ impl AudioBridge {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(true)
         .compact()
@@ -394,112 +394,157 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Backoff between reconnect attempts when the gRPC server is
+/// unreachable or a stream ends / errors. Fixed 1 s — the audio
+/// engine is already running at idle while we wait, so there is no
+/// rush. The user is expected to Ctrl+C if they want to abort.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
 async fn run(args: &Args, audio: Option<&AudioBridge>) -> Result<()> {
-    info!(target: "osi.gt", "connecting");
-    let mut gt_client = GroundTruthServiceClient::connect(args.endpoint.clone())
-        .await
-        .context("failed to connect to GroundTruthService")?;
-    info!(target: "osi.gt", "connected, subscribing to StreamGroundTruth");
-
-    info!(target: "osi.hv", "connecting");
-    let mut hv_client = HostVehicleDataServiceClient::connect(args.endpoint.clone())
-        .await
-        .context("failed to connect to HostVehicleDataService")?;
-    info!(target: "osi.hv", "connected, subscribing to StreamHostVehicleData");
-
-    let mut gt_stream = gt_client
-        .stream_ground_truth(())
-        .await
-        .context("StreamGroundTruth RPC failed")?
-        .into_inner();
-    let mut hv_stream = hv_client
-        .stream_host_vehicle_data(())
-        .await
-        .context("StreamHostVehicleData RPC failed")?
-        .into_inner();
-
     let mut scene = SceneState::new();
     let mut gt_count = 0usize;
     let mut hv_count = 0usize;
     let mut total = 0usize;
     let log_every = args.log_every.max(1);
 
-    loop {
-        tokio::select! {
-            gt = gt_stream.next() => {
-                match gt {
-                    Some(Ok(frame)) => {
-                        scene.update_from_ground_truth(&frame);
-                        gt_count += 1;
-                        total += 1;
-                        if gt_count % log_every == 1 {
-                            log_scene(&scene, "gt", gt_count);
+    // Announce "waiting for server" exactly once per disconnection
+    // episode so the log doesn't fill with one retry line per
+    // second during an extended outage. Reset to `false` after a
+    // successful connect so the next outage re-announces.
+    let mut announced_waiting = false;
+
+    'reconnect: loop {
+        // Step 1: dial both gRPC services. Any failure here means
+        // the server is down, still booting, or on a different
+        // endpoint — in all cases we just wait and retry.
+        let gt_connect = GroundTruthServiceClient::connect(args.endpoint.clone()).await;
+        let hv_connect = HostVehicleDataServiceClient::connect(args.endpoint.clone()).await;
+        let (mut gt_client, mut hv_client) = match (gt_connect, hv_connect) {
+            (Ok(g), Ok(h)) => (g, h),
+            (gt_res, hv_res) => {
+                if !announced_waiting {
+                    warn!(
+                        target: "osi",
+                        endpoint = %args.endpoint,
+                        gt_err = ?gt_res.as_ref().err().map(|e| e.to_string()),
+                        hv_err = ?hv_res.as_ref().err().map(|e| e.to_string()),
+                        "server unreachable; waiting for OSI streams (Ctrl+C to abort)"
+                    );
+                    announced_waiting = true;
+                }
+                tokio::time::sleep(RECONNECT_BACKOFF).await;
+                continue 'reconnect;
+            }
+        };
+
+        // Step 2: subscribe to both server-streaming RPCs. If the
+        // server is up but the RPC methods aren't implemented, we
+        // also retry rather than crashing.
+        let gt_sub = gt_client.stream_ground_truth(()).await;
+        let hv_sub = hv_client.stream_host_vehicle_data(()).await;
+        let (mut gt_stream, mut hv_stream) = match (gt_sub, hv_sub) {
+            (Ok(g), Ok(h)) => (g.into_inner(), h.into_inner()),
+            (gt_res, hv_res) => {
+                warn!(
+                    target: "osi",
+                    gt_err = ?gt_res.as_ref().err().map(|e| e.to_string()),
+                    hv_err = ?hv_res.as_ref().err().map(|e| e.to_string()),
+                    "stream subscription failed; retrying"
+                );
+                tokio::time::sleep(RECONNECT_BACKOFF).await;
+                continue 'reconnect;
+            }
+        };
+
+        info!(
+            target: "osi",
+            endpoint = %args.endpoint,
+            "connected, streaming GroundTruth + HostVehicleData"
+        );
+        announced_waiting = false;
+
+        // Step 3: consume frames until a stream error/end kicks us
+        // back to the reconnect loop, or max_frames is reached and
+        // we can return cleanly.
+        loop {
+            tokio::select! {
+                gt = gt_stream.next() => {
+                    match gt {
+                        Some(Ok(frame)) => {
+                            scene.update_from_ground_truth(&frame);
+                            gt_count += 1;
+                            total += 1;
+                            if gt_count % log_every == 1 {
+                                log_scene(&scene, "gt", gt_count);
+                            }
+                        }
+                        Some(Err(status)) => {
+                            warn!(target: "osi.gt", error = %status, "stream error, reconnecting");
+                            tokio::time::sleep(RECONNECT_BACKOFF).await;
+                            continue 'reconnect;
+                        }
+                        None => {
+                            info!(target: "osi.gt", "stream ended, reconnecting");
+                            tokio::time::sleep(RECONNECT_BACKOFF).await;
+                            continue 'reconnect;
                         }
                     }
-                    Some(Err(status)) => {
-                        warn!(target: "osi.gt", error = %status, "stream error");
-                        break;
-                    }
-                    None => {
-                        info!(target: "osi.gt", "stream ended");
-                        break;
+                }
+                hv = hv_stream.next() => {
+                    match hv {
+                        Some(Ok(frame)) => {
+                            scene.update_from_host_vehicle(&frame);
+                            hv_count += 1;
+                            total += 1;
+                            if hv_count % log_every == 1 {
+                                log_scene(&scene, "hv", hv_count);
+                            }
+                        }
+                        Some(Err(status)) => {
+                            warn!(target: "osi.hv", error = %status, "stream error, reconnecting");
+                            tokio::time::sleep(RECONNECT_BACKOFF).await;
+                            continue 'reconnect;
+                        }
+                        None => {
+                            info!(target: "osi.hv", "stream ended, reconnecting");
+                            tokio::time::sleep(RECONNECT_BACKOFF).await;
+                            continue 'reconnect;
+                        }
                     }
                 }
             }
-            hv = hv_stream.next() => {
-                match hv {
-                    Some(Ok(frame)) => {
-                        scene.update_from_host_vehicle(&frame);
-                        hv_count += 1;
-                        total += 1;
-                        if hv_count % log_every == 1 {
-                            log_scene(&scene, "hv", hv_count);
-                        }
-                    }
-                    Some(Err(status)) => {
-                        warn!(target: "osi.hv", error = %status, "stream error");
-                        break;
-                    }
-                    None => {
-                        info!(target: "osi.hv", "stream ended");
-                        break;
-                    }
+
+            // Push the latest powertrain RPM and kinematic speed to the
+            // audio thread. If the scene's powertrain snapshot has no RPM
+            // (proto2 optional unset) the audio side simply keeps its
+            // previous target so the smoother glides rather than snapping
+            // back to idle. The speed atomic defaults to 0 until the first
+            // valid GroundTruth arrives — road noise stays muted below the
+            // onset threshold so that is silent too.
+            if let Some(bridge) = audio {
+                if let Some(rpm) = scene.host().powertrain.rpm {
+                    bridge.set_rpm(rpm as f32);
+                }
+                if let Some(throttle) = scene.host().powertrain.throttle {
+                    bridge.set_throttle(throttle as f32);
+                }
+                if scene.host().kinematics.valid {
+                    bridge.set_speed(scene.host().kinematics.speed as f32);
                 }
             }
-        }
 
-        // Push the latest powertrain RPM and kinematic speed to the
-        // audio thread. If the scene's powertrain snapshot has no RPM
-        // (proto2 optional unset) the audio side simply keeps its
-        // previous target so the smoother glides rather than snapping
-        // back to idle. The speed atomic defaults to 0 until the first
-        // valid GroundTruth arrives — road noise stays muted below the
-        // onset threshold so that is silent too.
-        if let Some(bridge) = audio {
-            if let Some(rpm) = scene.host().powertrain.rpm {
-                bridge.set_rpm(rpm as f32);
+            if args.max_frames > 0 && total >= args.max_frames {
+                info!(
+                    target: "osi.scene",
+                    total,
+                    gt_count,
+                    hv_count,
+                    "max_frames reached"
+                );
+                return Ok(());
             }
-            if let Some(throttle) = scene.host().powertrain.throttle {
-                bridge.set_throttle(throttle as f32);
-            }
-            if scene.host().kinematics.valid {
-                bridge.set_speed(scene.host().kinematics.speed as f32);
-            }
-        }
-
-        if args.max_frames > 0 && total >= args.max_frames {
-            info!(
-                target: "osi.scene",
-                total,
-                gt_count,
-                hv_count,
-                "max_frames reached"
-            );
-            break;
         }
     }
-
-    Ok(())
 }
 
 fn log_scene(scene: &SceneState, source: &'static str, frame_idx: usize) {
