@@ -155,6 +155,7 @@ struct Args {
 struct AudioBridge {
     engine: AudioEngine,
     rpm: Arc<AtomicU32>,
+    throttle: Arc<AtomicU32>,
     speed: Arc<AtomicU32>,
 }
 
@@ -172,8 +173,14 @@ impl AudioBridge {
         wind_gain: f32,
     ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
+        // Default throttle to a low-idle load so the engine has some
+        // combustion noise even before the first HostVehicleData frame
+        // arrives — matches how a real idle feels (small non-zero
+        // load to keep the engine running).
+        let throttle_slot = Arc::new(AtomicU32::new(0.08_f32.to_bits()));
         let speed_slot = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let rpm_reader = Arc::clone(&rpm_slot);
+        let throttle_reader = Arc::clone(&throttle_slot);
         let speed_reader = Arc::clone(&speed_slot);
 
         let engine = AudioEngine::start(move |cfg| {
@@ -232,6 +239,7 @@ impl AudioBridge {
             };
 
             let mut rpm_smooth = idle_rpm;
+            let mut throttle_smooth = 0.08_f32;
             let mut speed_smooth = 0.0_f32;
 
             // 1-pole IIR lowpass coefficient derived from the requested
@@ -243,11 +251,13 @@ impl AudioBridge {
             move || {
                 let rpm_target = f32::from_bits(rpm_reader.load(Ordering::Relaxed));
                 rpm_smooth += (rpm_target - rpm_smooth) * alpha;
+                let throttle_target = f32::from_bits(throttle_reader.load(Ordering::Relaxed));
+                throttle_smooth += (throttle_target - throttle_smooth) * alpha;
                 let speed_target = f32::from_bits(speed_reader.load(Ordering::Relaxed));
                 speed_smooth += (speed_target - speed_smooth) * alpha;
 
                 // Engine path: synth → cabin → engine spatializer
-                let engine_mono = synth.tick(rpm_smooth);
+                let engine_mono = synth.tick(rpm_smooth, throttle_smooth);
                 let engine_coloured = match cabin.as_mut() {
                     Some(c) => c.process(engine_mono),
                     None => engine_mono,
@@ -282,6 +292,7 @@ impl AudioBridge {
         Ok(Self {
             engine,
             rpm: rpm_slot,
+            throttle: throttle_slot,
             speed: speed_slot,
         })
     }
@@ -289,6 +300,12 @@ impl AudioBridge {
     #[inline]
     fn set_rpm(&self, rpm: f32) {
         self.rpm.store(rpm.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn set_throttle(&self, throttle: f32) {
+        self.throttle
+            .store(throttle.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -461,6 +478,9 @@ async fn run(args: &Args, audio: Option<&AudioBridge>) -> Result<()> {
         if let Some(bridge) = audio {
             if let Some(rpm) = scene.host().powertrain.rpm {
                 bridge.set_rpm(rpm as f32);
+            }
+            if let Some(throttle) = scene.host().powertrain.throttle {
+                bridge.set_throttle(throttle as f32);
             }
             if scene.host().kinematics.valid {
                 bridge.set_speed(scene.host().kinematics.speed as f32);

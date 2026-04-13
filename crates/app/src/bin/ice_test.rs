@@ -22,7 +22,7 @@ use tracing::info;
 #[derive(Parser, Debug)]
 #[command(
     name = "ice-test",
-    about = "Phase 4 ICE pulse-train synthesis sanity check"
+    about = "Phase 4/5/6a ICE pulse-train synthesis sanity check"
 )]
 struct Args {
     /// Fixed RPM (ignored if --sweep is set).
@@ -44,6 +44,16 @@ struct Args {
     /// Output gain multiplier applied on top of the preset's own gain.
     #[arg(long, default_value_t = 1.0)]
     gain: f32,
+
+    /// Fixed throttle / load in `[0.0, 1.0]`. In `--sweep` mode load
+    /// tracks the RPM triangle unless `--fixed-load` is also set.
+    #[arg(long, default_value_t = 0.8)]
+    load: f32,
+
+    /// When set together with `--sweep`, hold load constant at
+    /// `--load` instead of tracking the RPM ramp.
+    #[arg(long, default_value_t = false)]
+    fixed_load: bool,
 }
 
 fn main() -> Result<()> {
@@ -63,6 +73,8 @@ fn main() -> Result<()> {
         sweep_period = args.sweep_period,
         seconds = args.seconds,
         gain = args.gain,
+        load = args.load,
+        fixed_load = args.fixed_load,
         "starting ice test"
     );
 
@@ -70,6 +82,8 @@ fn main() -> Result<()> {
     let sweep = args.sweep;
     let sweep_period = args.sweep_period.max(0.1);
     let user_gain = args.gain.max(0.0);
+    let fixed_load = args.load.clamp(0.0, 1.0);
+    let fixed_load_mode = args.fixed_load || !args.sweep;
 
     let engine = AudioEngine::start(move |cfg| {
         let preset = IceConfig::i4_na();
@@ -80,15 +94,20 @@ fn main() -> Result<()> {
         let mut t_sec = 0.0_f32;
 
         move || {
-            let rpm = if sweep {
+            let tri = if sweep {
                 let phase = (t_sec % sweep_period) / sweep_period;
-                let tri = 1.0 - (2.0 * phase - 1.0).abs();
+                1.0 - (2.0 * phase - 1.0).abs()
+            } else {
+                0.0
+            };
+            let rpm = if sweep {
                 idle + (redline - idle) * tri
             } else {
                 mode_rpm
             };
+            let load = if fixed_load_mode { fixed_load } else { tri };
             t_sec += inv_sr;
-            let s = synth.tick(rpm) * user_gain;
+            let s = synth.tick(rpm, load) * user_gain;
             (s, s)
         }
     })?;

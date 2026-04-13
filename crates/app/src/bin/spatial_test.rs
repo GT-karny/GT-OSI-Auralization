@@ -86,7 +86,7 @@ fn main() -> Result<()> {
                 distance_m: 1.0,
             });
 
-            let mono = synth.tick(rpm) * gain;
+            let mono = synth.tick(rpm, 0.8) * gain;
             t_sec += inv_sr;
             hrtf.process(mono)
         }
