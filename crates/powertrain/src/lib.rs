@@ -38,12 +38,42 @@
 //! as the "loping" sub-harmonic. Rationale and literature refs in
 //! `docs/investigations/engine-sound-realism-phase7a.md`.
 //!
+//! Phase 7b (pressure-release pulse primitive) — the per-firing
+//! decay-IIR envelope and the load-blended brightness tilt are
+//! replaced by a single closed-form pulse shape inspired by Dörfler
+//! et al.'s Pulse-Train-Resonator (arXiv:2603.09391):
+//!
+//! ```text
+//! E(φ)     = (1 − exp(−α·φ)) · exp(−β·φ)
+//! φ_mod    = 2π · (φ/2π)^ν
+//! pulse    = E(φ) · Σₖ aₖ · q^k · sin(k · φ_mod)       where q = exp(−½·λ)
+//! ```
+//!
+//! `φ` is the within-firing-cycle phase in `[0, 2π)`, identical to
+//! Phase 7a's `firing_phase`. `α` controls attack sharpness, `β`
+//! controls tail length, `ν` is a thermodynamic phase-bend that
+//! compresses the attack (hot leading edge) and stretches the tail,
+//! and `λ` is a per-harmonic spectral-tilt coefficient that takes the
+//! place of Phase 6a's `brightness_floor`. All four parameters are
+//! linearly interpolated between an *idle* and a *WOT* set by `load`,
+//! which replaces the old per-cycle decay-time-constant machinery
+//! with a physically-grounded mapping: higher load → sharper attack,
+//! longer tail, harder onset, brighter spectrum. The harmonic
+//! amplitudes `aₖ` are the existing `harmonic_amplitudes` slots; the
+//! existing half-order bank is kept as an additive layer and also
+//! gated by `E(φ)`, so both pulse and half-order content live or die
+//! with each firing. Rationale and literature pointers are in
+//! `docs/investigations/engine-sound-realism-phase7b.md`.
+//!
 //! # Real-time contract
 //!
 //! All allocation happens in [`IceAdditiveSynth::new`]. `tick` is a pure
 //! RT hot path: no `Vec` growth, no locking, no syscalls, no tracing.
 //! Per-cylinder state is kept on stack-allocated fixed-size arrays
 //! sized by [`MAX_CYLINDERS`], with `n_cyl` caching the active count.
+//! The Phase 7b pulse primitive costs two `exp()`, one `powf()`, and
+//! `K` `sin()` calls per sample (`K` = harmonic count), which at
+//! 48 kHz is well inside a typical RT budget.
 
 use std::f32::consts::TAU;
 
@@ -333,12 +363,6 @@ pub struct IceConfig {
     /// and into "engine bay". Empty vector = disabled.
     pub half_order_amplitudes: Vec<f32>,
 
-    // ---- Phase 6a: load-dependent spectral tilt ----
-    /// Per-harmonic rolloff applied at `load = 0`. Harmonic `k`
-    /// (1-indexed) is multiplied by `brightness_floor^(k-1)` in the
-    /// fully-off-throttle limit. Higher values → brighter idle/coast.
-    /// Typical 0.55–0.75.
-    pub brightness_floor: f32,
     /// Overall harmonic-stack level multiplier at `load = 0`. Scales
     /// linearly to `1.0` at `load = 1`. Set above zero so off-throttle
     /// combustion remains audible. Typical 0.35–0.55.
@@ -370,25 +394,45 @@ pub struct IceConfig {
     /// identical and strict N-periodicity is preserved.
     pub cyl_bias_depth: f32,
 
-    // ---- Phase 6b: per-firing decay envelope ----
-    /// Peak of the per-firing envelope that multiplies the harmonic
-    /// stack. Each time the firing phase wraps, the envelope is
-    /// re-armed to this value. Together with `firing_env_floor` and
-    /// `firing_env_tau_s` this replaces the previous continuous-sine
-    /// behaviour with an impulsive pulse-train character: at low RPM
-    /// the envelope decays all the way to the floor between firings
-    /// ("chuff chuff"); at high RPM it barely decays at all and the
-    /// harmonic stack melts into a smooth drone. This is the
-    /// single largest "stop sounding like an organ" improvement.
-    pub firing_env_peak: f32,
-    /// Floor that the envelope decays toward between firings. Keep
-    /// above zero so the harmonic stack never drops to silence
-    /// mid-cycle. Typical 0.7–0.85.
-    pub firing_env_floor: f32,
-    /// Exponential decay time constant in seconds. Independent of
-    /// RPM (absolute time): ~8 ms gives a pronounced chuff at idle
-    /// and smooth blending above ~4000 rpm for a 4-cyl.
-    pub firing_env_tau_s: f32,
+    // ---- Phase 7b: pressure-release pulse primitive ----
+    // Dörfler-style per-firing pulse shape. `φ` is the within-cycle
+    // phase in `[0, 2π)`; the envelope is
+    //     `E(φ) = (1 − exp(−α·φ)) · exp(−β·φ)`.
+    // All four pulse parameters are linearly interpolated between
+    // the *idle* and *WOT* values by `load ∈ [0, 1]`, so throttling
+    // up physically sharpens the attack (`α↑`), lengthens the tail
+    // (`β↓`), compresses the onset harder (`ν↓`), and tilts the
+    // spectrum brighter (`λ↓`). These four together replace Phase
+    // 6a's `brightness_floor` and Phase 6b's `firing_env_*` state.
+    /// Attack-rate coefficient of the pressure pulse envelope at
+    /// `load = 0`. Larger values give a faster rise. Typical 3–5.
+    pub pulse_alpha_idle: f32,
+    /// Attack-rate coefficient at `load = 1`. Should be `> idle`.
+    /// Typical 6–9.
+    pub pulse_alpha_wot: f32,
+    /// Tail-decay coefficient of the pressure pulse envelope at
+    /// `load = 0`. Larger values give a shorter tail. Typical 1.8–2.5.
+    pub pulse_beta_idle: f32,
+    /// Tail-decay coefficient at `load = 1`. Should be `< idle`
+    /// so WOT has a longer post-peak ring. Typical 1.0–1.5.
+    pub pulse_beta_wot: f32,
+    /// Phase-bend exponent at `load = 0`. Maps `φ → 2π · (φ/2π)^ν`
+    /// so the intra-cycle sine arguments speed up during the first
+    /// part of the pulse. Values `< 1` compress the onset, values
+    /// `> 1` stretch it. Typical 0.65–0.80.
+    pub pulse_nu_idle: f32,
+    /// Phase-bend exponent at `load = 1`. Should be `< idle` for a
+    /// harder onset at WOT. Typical 0.50–0.60.
+    pub pulse_nu_wot: f32,
+    /// Per-harmonic spectral tilt coefficient at `load = 0`. The
+    /// `k`-th harmonic is scaled by `exp(−½·k·λ)`, so higher `λ`
+    /// damps the upper harmonics harder. This replaces Phase 6a's
+    /// `brightness_floor` and has the same intent: off-throttle is
+    /// darker, WOT is brighter. Typical 0.20–0.30.
+    pub pulse_lambda_idle: f32,
+    /// Spectral tilt coefficient at `load = 1`. Should be `< idle`
+    /// so WOT brings the upper harmonics forward. Typical 0.10–0.18.
+    pub pulse_lambda_wot: f32,
 
     // ---- Phase 5: exhaust processing chain ----
     /// Fundamental of the feedback-comb exhaust model (Hz). This sets
@@ -482,10 +526,10 @@ impl IceConfig {
             // crank order and is strongly present in real I4
             // measurements. k = 0.5, 1.5, 2.5, 3.5 of f_fire.
             half_order_amplitudes: vec![0.06, 0.14, 0.10, 0.07],
-            // Off-throttle, harmonic k attenuates by ~0.68^(k-1): k=1
-            // stays at 1.0, k=5 drops to ~0.22, k=10 to ~0.04. This
-            // gives a subdued idle that opens up noticeably on load.
-            brightness_floor: 0.68,
+            // Off-throttle stays audible at ~45% of WOT level. The
+            // old `brightness_floor` is gone — spectral tilt now
+            // comes from `pulse_lambda_*` below, which is the
+            // physically-grounded way to express it.
             harmonic_level_floor: 0.45,
             // CCV anchor: gasoline engines typically show 1–3% COV of
             // IMEP; a ±1.2% frequency and ±6% amplitude jitter lands
@@ -499,18 +543,39 @@ impl IceConfig {
             // f_fire / 4 = rpm / 120 Hz — ~6.7 Hz at 800 rpm, clearly
             // audible as an AM-style slow modulation.
             cyl_bias_depth: 0.03,
-            // Pulse-train envelope: peak 2.0 → floor 0.55 over ~6 ms.
-            // At 800 rpm idle (37.5 ms cycle) exp(-37.5/6) ≈ 0.002
-            // so the envelope settles fully to the floor between
-            // firings (unmistakable chuff). At 6000 rpm (5 ms cycle)
-            // exp(-5/6) ≈ 0.435 of the peak-to-floor gap remains, so
-            // cycles smear into a smooth high-RPM drone. Peak-to-
-            // floor dynamic range is ~3.6× which is well inside the
-            // pre-`tanh` headroom left by `harmonic_amplitudes` and
-            // the asymmetric soft-clipper below.
-            firing_env_peak: 2.0,
-            firing_env_floor: 0.55,
-            firing_env_tau_s: 0.006,
+            // Pressure-release pulse primitive. At idle the pulse is
+            // soft (slow attack, slower decay, rounder onset, duller
+            // spectrum); at WOT it hardens into a fast crack with a
+            // longer reverberating tail and more upper-harmonic
+            // content. Values follow the anchors in Dörfler et al.
+            // (PTR, arXiv:2603.09391) table of learned parameters
+            // for naturally-aspirated four-strokes.
+            //
+            // Quick check at α=4, β=2 (idle): E peaks at φ ≈ ln(3)/4
+            // ≈ 0.27 rad with E ≈ 0.38. At α=7, β=1.2 (WOT): peaks
+            // at φ ≈ 0.28 rad with E ≈ 0.61 — a natural ~1.6× peak
+            // lift from load alone, on top of the `harmonic_level_
+            // floor`→1.0 level ramp above.
+            pulse_alpha_idle: 4.0,
+            pulse_alpha_wot: 7.0,
+            pulse_beta_idle: 2.0,
+            pulse_beta_wot: 1.2,
+            // Phase-bend ν < 1 compresses the early part of φ so
+            // the sines' effective frequency is higher near t=0.
+            // ν = 0.70 at idle → the first 25% of the cycle is
+            // mapped to ~35% of `φ_mod`; ν = 0.55 at WOT pushes
+            // that to ~46%, which is what gives the "hard leading
+            // edge" perceptual cue of a heavily-loaded combustion.
+            pulse_nu_idle: 0.70,
+            pulse_nu_wot: 0.55,
+            // λ = 0.25 (idle): k=1 keeps 88%, k=5 keeps 53%, k=10
+            // keeps 29%. λ = 0.15 (WOT): k=5 keeps 69%, k=10 keeps
+            // 47%. That 1.6× WOT brightness lift across the top
+            // harmonics is roughly what the old brightness_floor =
+            // 0.68 coast → 1.0 WOT sweep produced, but via a much
+            // more physical mechanism.
+            pulse_lambda_idle: 0.25,
+            pulse_lambda_wot: 0.15,
             // Physical anchor: ~1.5 m exhaust pipe at ~350 m/s gives a
             // fundamental near c/(2L) ≈ 117 Hz. Feedback held modest
             // (0.55 → Q ≈ 2.2) so the comb rings for only ~5 ms after
@@ -604,12 +669,6 @@ pub struct IceAdditiveSynth {
     // independent jitter streams.
     cyl_freq_mult: [f32; MAX_CYLINDERS],
     cyl_amp_mult: [f32; MAX_CYLINDERS],
-    // Per-firing exponential decay envelope for each cylinder: re-
-    // armed to `firing_env_peak · cyl_bias[i]` when that cylinder
-    // fires, decays toward `firing_env_floor · cyl_bias[i]`. All
-    // cylinders decay each sample; only the currently-firing cyl's
-    // state gates the harmonic stack.
-    cyl_firing_env: [f32; MAX_CYLINDERS],
     // Per-firing pulse-burst envelope for each cylinder, re-armed to
     // `cyl_bias[i]` when that cylinder fires. All cylinders' bursts
     // are summed into the burst voice so adjacent-cylinder bursts can
@@ -617,19 +676,29 @@ pub struct IceAdditiveSynth {
     cyl_pulse_env: [f32; MAX_CYLINDERS],
     // Persistent cylinder-to-cylinder amplitude bias, drawn once at
     // `new()` time from `cfg.cyl_bias_depth`. Typically `1 ± 0.03`
-    // per cylinder.
+    // per cylinder. Phase 7b applies this directly to the pulse
+    // primitive output rather than through a re-arm peak, since the
+    // pulse envelope is now a closed-form function of the firing
+    // phase instead of a decay-IIR state.
     cyl_bias: [f32; MAX_CYLINDERS],
     // Independent jitter RNG per cylinder so successive firings'
     // jitter is decorrelated.
     cyl_rng: [XorShift32; MAX_CYLINDERS],
-
-    firing_env_decay_coef: f32,
 
     // Sub-integer-order phase accumulator running at `f_fire / 2`.
     // Driving the half-order bank from its own accumulator (rather
     // than reusing `firing_phase * 0.5`) is necessary because a
     // rectified half-sine would have the wrong spectrum.
     half_phase: f32,
+
+    /// Precomputed normalization constant for the Phase 7b
+    /// pressure-release envelope. Chosen at `new()` time so that
+    /// `E(φ_peak) * pulse_norm = 2.0` with the idle `(α, β)` pair —
+    /// matches Phase 7a's `firing_env_peak = 2.0` anchor, keeping
+    /// the internal pre-`tanh` amplitude budget consistent across
+    /// the refactor. At WOT, α/β give a larger peak, which naturally
+    /// lifts the output on throttle without extra tuning.
+    pulse_norm: f32,
 
     pulse_burst_decay_coef: f32,
     pulse_burst_rng: XorShift32,
@@ -674,17 +743,27 @@ impl IceAdditiveSynth {
             sample_rate,
         );
 
-        // Per-sample decay coefficient for the firing envelope. Using
-        // `exp(-1 / (tau_s * sr))` so the envelope reaches `1/e` of
-        // the peak-to-floor gap after `tau_s` seconds, regardless of
-        // sample rate. RPM is not part of the coefficient — short
-        // (absolute) tau lets the envelope finish decaying between
-        // widely-spaced idle firings but barely move between tightly-
-        // spaced redline firings.
-        let firing_env_tau_samples = (cfg.firing_env_tau_s * sample_rate).max(1.0);
-        let firing_env_decay_coef = (-1.0 / firing_env_tau_samples).exp();
+        // Phase 7b pulse normalization. The idle-preset pressure
+        // envelope `(1 - exp(-α·φ)) · exp(-β·φ)` peaks at
+        // `φ_peak = ln(1 + α/β) / α`; at that phase E has a value
+        // that depends only on (α, β). Divide the envelope output
+        // by that peak to normalise the idle peak to 1.0, then
+        // multiply by `2.0` so the peak matches Phase 7a's
+        // `firing_env_peak = 2.0` and the internal pre-`tanh`
+        // amplitude budget stays the same. At WOT the (α, β) pair
+        // gives a higher peak (~1.6× idle) so WOT is naturally
+        // louder without any extra scaling.
+        let phi_peak_idle = (1.0 + cfg.pulse_alpha_idle / cfg.pulse_beta_idle.max(1e-6)).ln()
+            / cfg.pulse_alpha_idle.max(1e-6);
+        let e_peak_idle = (1.0 - (-cfg.pulse_alpha_idle * phi_peak_idle).exp())
+            * (-cfg.pulse_beta_idle * phi_peak_idle).exp();
+        let pulse_norm = 2.0 / e_peak_idle.max(1e-4);
 
-        // Same pattern for the much faster per-firing pulse burst.
+        // Per-sample decay coefficient for the per-firing combustion
+        // pulse burst. Phase 7b replaced the per-cylinder firing
+        // envelope with a closed-form pulse primitive, but the
+        // band-passed noise burst voice still uses an IIR decay so
+        // its τ is still a separate config parameter.
         let pulse_burst_tau_samples = (cfg.pulse_burst_tau_s * sample_rate).max(1.0);
         let pulse_burst_decay_coef = (-1.0 / pulse_burst_tau_samples).exp();
         let pulse_burst_bp =
@@ -713,14 +792,12 @@ impl IceAdditiveSynth {
             *rng = XorShift32::new(0x7717_11CE ^ ((i as u32).wrapping_mul(0x9E37_79B9)));
         }
 
-        // Per-cylinder envelope states: all cylinders start at the
-        // floor so the harmonic stack is not dead before the first
-        // firing. Cyl 0 is armed to peak so it "fires" on sample 0 —
-        // otherwise total_firings stays at zero until the first wrap
-        // and the synth takes a full firing period to come to life.
-        let mut cyl_firing_env = [cfg.firing_env_floor; MAX_CYLINDERS];
+        // Per-cylinder pulse burst starts armed on cylinder 0 so it
+        // "fires" on sample 0. The pressure-release pulse primitive
+        // itself has no state — `E(φ = 0) = 0` so the very first
+        // sample contributes nothing and the pulse rises naturally
+        // as the firing phase advances.
         let mut cyl_pulse_env = [0.0_f32; MAX_CYLINDERS];
-        cyl_firing_env[0] = cfg.firing_env_peak * cyl_bias[0];
         cyl_pulse_env[0] = cyl_bias[0];
 
         Self {
@@ -731,12 +808,11 @@ impl IceAdditiveSynth {
             n_cyl,
             cyl_freq_mult: [1.0; MAX_CYLINDERS],
             cyl_amp_mult: [1.0; MAX_CYLINDERS],
-            cyl_firing_env,
             cyl_pulse_env,
             cyl_bias,
             cyl_rng,
-            firing_env_decay_coef,
             half_phase: 0.0,
+            pulse_norm,
             pulse_burst_decay_coef,
             pulse_burst_rng: XorShift32::new(0x9A55_9A55),
             pulse_burst_bp,
@@ -775,20 +851,12 @@ impl IceAdditiveSynth {
         }
         let load = load.clamp(0.0, 1.0);
 
-        // ---- Harmonic stack over the firing frequency -----------
-        // A single phase accumulator still drives the harmonic stack
-        // so that its integer harmonics land at `k × f_fire`. What
-        // changed in Phase 7a is that the phase increment uses the
-        // *currently firing* cylinder's freq-mult — successive
-        // firings pull from independent jitter streams.
+        // ---- Phase 7b pressure-release pulse over f_fire --------
+        // A single phase accumulator drives the pulse primitive so
+        // its integer harmonics land at `k × f_fire`, jittered by
+        // the currently-firing cylinder's freq-mult (Phase 7a).
         let n_cyl = self.n_cyl;
         let f_fire = self.cfg.cylinders as f32 * rpm / 120.0;
-        // The cylinder whose firing window we are currently in is the
-        // one whose re-arm was the most recent — i.e. total_firings
-        // has just been incremented into that slot. We compute
-        // `current_cyl` *before* advancing the phase so the freq/amp
-        // mults of the cylinder that fired last are the ones that
-        // stretch/scale its own firing window.
         let current_cyl = (self.total_firings as usize) % n_cyl;
         let dp = TAU * f_fire * self.inv_sample_rate * self.cyl_freq_mult[current_cyl];
         let mut phase = self.firing_phase + dp;
@@ -797,17 +865,17 @@ impl IceAdditiveSynth {
             phase -= TAU;
             self.total_firings += 1;
             // The next cylinder in firing order just fired. Re-roll
-            // its independent jitter stream and re-arm its envelopes
-            // to their peaks (scaled by the cylinder's persistent
-            // bias so a strong cylinder is consistently stronger).
+            // its independent jitter stream and re-arm its
+            // pulse-burst envelope (the pressure-release pulse
+            // itself needs no re-arm — `E(φ = 0) = 0` and the
+            // firing phase has just wrapped to 0, so the primitive
+            // starts a fresh envelope automatically).
             let next_cyl = (self.total_firings as usize) % n_cyl;
             let jf = self.cyl_rng[next_cyl].next_white();
             self.cyl_freq_mult[next_cyl] = 1.0 + jf * self.cfg.freq_jitter_depth;
             let ja = self.cyl_rng[next_cyl].next_white();
             self.cyl_amp_mult[next_cyl] = 1.0 + ja * self.cfg.amp_jitter_depth;
-            let bias = self.cyl_bias[next_cyl];
-            self.cyl_firing_env[next_cyl] = self.cfg.firing_env_peak * bias;
-            self.cyl_pulse_env[next_cyl] = bias;
+            self.cyl_pulse_env[next_cyl] = self.cyl_bias[next_cyl];
             firing_cyl = next_cyl;
         }
         self.firing_phase = phase;
@@ -822,54 +890,72 @@ impl IceAdditiveSynth {
             self.half_phase -= TAU;
         }
 
-        // Decay every cylinder's firing envelope toward its
-        // per-cylinder floor (the floor is scaled by `cyl_bias[i]`
-        // so a strong cylinder also sits on a slightly higher floor
-        // — preserves the strong/weak ratio even between firings).
-        // Only the `firing_cyl` slot gates the harmonic stack, but
-        // the other slots are still useful downstream for the
-        // pulse-burst sum.
-        let env_floor = self.cfg.firing_env_floor;
-        let decay = self.firing_env_decay_coef;
-        for i in 0..n_cyl {
-            let floor_i = env_floor * self.cyl_bias[i];
-            self.cyl_firing_env[i] = floor_i + (self.cyl_firing_env[i] - floor_i) * decay;
-        }
+        // Load-interpolated pulse-shape parameters. Linear blend
+        // between the `_idle` and `_wot` anchors is the simplest
+        // faithful mapping that stays monotone in load — higher
+        // load always means sharper attack (α↑), longer tail (β↓),
+        // harder onset (ν↓), brighter spectrum (λ↓).
+        let alpha = self.cfg.pulse_alpha_idle
+            + (self.cfg.pulse_alpha_wot - self.cfg.pulse_alpha_idle) * load;
+        let beta =
+            self.cfg.pulse_beta_idle + (self.cfg.pulse_beta_wot - self.cfg.pulse_beta_idle) * load;
+        let nu = self.cfg.pulse_nu_idle + (self.cfg.pulse_nu_wot - self.cfg.pulse_nu_idle) * load;
+        let lambda = self.cfg.pulse_lambda_idle
+            + (self.cfg.pulse_lambda_wot - self.cfg.pulse_lambda_idle) * load;
 
-        // Load-dependent per-harmonic tilt: at load=0, harmonic k is
-        // multiplied by `brightness_floor^(k-1)`; at load=1 the tilt
-        // is identity. Blended linearly in `load`.
-        let floor = self.cfg.brightness_floor.clamp(0.0, 1.0);
-        let mut tilt = 1.0_f32;
+        // Closed-form pressure-release envelope
+        //     E(φ) = (1 − exp(−α·φ)) · exp(−β·φ)
+        // scaled by the precomputed `pulse_norm` so the idle-preset
+        // peak is 2.0 — matches Phase 7a's `firing_env_peak` anchor.
+        // At φ = 0 this is exactly 0, so the first sample of every
+        // cycle is silent and the pulse rises naturally — the sign
+        // of a real pressure-gradient discontinuity.
+        let e_phase = (1.0 - (-alpha * phase).exp()) * (-beta * phase).exp() * self.pulse_norm;
+
+        // Thermodynamic phase-bend: maps φ ∈ [0, 2π] onto itself
+        // with a power-law curvature. `ν < 1` compresses the early
+        // part of the cycle (faster early sines) and stretches the
+        // tail. The `TAU` factor preserves the range so `φ_mod`
+        // still spans `[0, 2π]`.
+        let phi_ratio = (phase / TAU).clamp(0.0, 1.0);
+        let phi_mod = TAU * phi_ratio.powf(nu);
+
+        // Per-harmonic damping via a running product: the `k`-th
+        // harmonic is multiplied by `q^k` where `q = exp(−½·λ)`.
+        // This replaces the old load-blended brightness tilt with
+        // one `exp()` per sample, independent of harmonic count.
+        let q = (-0.5 * lambda).exp();
+        let mut harmonic_damp = q;
         let mut harmonic_sum = 0.0_f32;
         for (i, &amp) in self.cfg.harmonic_amplitudes.iter().enumerate() {
             let k = (i + 1) as f32;
-            let blend = tilt + (1.0 - tilt) * load;
-            harmonic_sum += amp * blend * (phase * k).sin();
-            tilt *= floor;
+            harmonic_sum += amp * harmonic_damp * (phi_mod * k).sin();
+            harmonic_damp *= q;
         }
 
-        // Sub-integer orders — (2*i + 1)/2 × f_fire. Drives the
-        // 30–350 Hz "engine body" region that integer-only stacks
-        // leave empty. Brightness tilt is approximated by pairing
-        // each half-order with the nearest integer-harmonic index
-        // (i.e. half index = i + 1 → same attenuation as harmonic
-        // number i + 1 in the integer bank above).
+        // Sub-integer orders — (2*i + 1)/2 × f_fire. Same `q^k`
+        // spectral tilt (using the *half-order* k so the damping
+        // tracks the actual frequency, not the index), driven from
+        // its own half-phase accumulator so the sub-integer spacing
+        // stays correct. Gated by the same `E(phase)` envelope as
+        // the integer stack so pulse and half-order content live
+        // and die together on each firing.
+        let mut half_sum = 0.0_f32;
         for (i, &amp) in self.cfg.half_order_amplitudes.iter().enumerate() {
-            let k = (2 * i + 1) as f32;
-            let tilt_k = floor.powi(i as i32);
-            let blend = tilt_k + (1.0 - tilt_k) * load;
-            harmonic_sum += amp * blend * (self.half_phase * k).sin();
+            let k_half = (2 * i + 1) as f32 * 0.5;
+            let damp = (-0.5 * k_half * lambda).exp();
+            let k_sine = (2 * i + 1) as f32;
+            half_sum += amp * damp * (self.half_phase * k_sine).sin();
         }
+        harmonic_sum += half_sum;
 
         let level = self.cfg.harmonic_level_floor + (1.0 - self.cfg.harmonic_level_floor) * load;
-        // Gate by the *currently firing* cylinder's state. Using one
-        // cylinder's env/amp mult means adjacent firings in the same
-        // engine cycle (cyl 0, 1, 2, 3 for I4) each stamp the
-        // harmonic stack with their own independent perturbation,
-        // and the persistent `cyl_bias` built into the envelope peak
-        // carries through as a consistent loud/quiet pattern.
-        harmonic_sum *= level * self.cyl_amp_mult[firing_cyl] * self.cyl_firing_env[firing_cyl];
+        // Final gating: the closed-form envelope, the cylinder's
+        // persistent bias (phase 7a), its per-cycle amplitude jitter,
+        // and the load-level floor. `cyl_amp_mult` is small (±6%)
+        // and `cyl_bias` is small (±3%) — they perturb the otherwise
+        // deterministic pulse without washing it out.
+        harmonic_sum *= level * self.cyl_amp_mult[firing_cyl] * self.cyl_bias[firing_cyl] * e_phase;
 
         // ---- Exhaust: feedback comb → parallel formant bank ----
         let comb_out = self.exhaust_comb.process(harmonic_sum);
@@ -961,7 +1047,6 @@ mod tests {
         assert!(cfg.exhaust_feedback > 0.0 && cfg.exhaust_feedback < 0.95);
         assert!(cfg.exhaust_wet > 0.0 && cfg.exhaust_wet <= 1.0);
         assert!(cfg.intake_mix > 0.0 && cfg.mech_mix > 0.0);
-        assert!(cfg.brightness_floor > 0.0 && cfg.brightness_floor < 1.0);
         assert!(cfg.harmonic_level_floor > 0.0 && cfg.harmonic_level_floor < 1.0);
         assert!(cfg.freq_jitter_depth > 0.0 && cfg.freq_jitter_depth < 0.1);
         assert!(cfg.amp_jitter_depth > 0.0 && cfg.amp_jitter_depth < 0.3);
@@ -969,9 +1054,17 @@ mod tests {
         assert!(
             cfg.combustion_attack_s > 0.0 && cfg.combustion_attack_s < cfg.combustion_release_s
         );
-        assert!(cfg.firing_env_peak > cfg.firing_env_floor);
-        assert!(cfg.firing_env_floor > 0.0);
-        assert!(cfg.firing_env_tau_s > 0.0 && cfg.firing_env_tau_s < 0.05);
+        // Phase 7b pulse primitive: WOT should always be sharper,
+        // longer-tailed, harder-onset, brighter than idle.
+        assert!(cfg.pulse_alpha_wot > cfg.pulse_alpha_idle);
+        assert!(cfg.pulse_beta_wot < cfg.pulse_beta_idle);
+        assert!(cfg.pulse_nu_wot < cfg.pulse_nu_idle);
+        assert!(cfg.pulse_lambda_wot < cfg.pulse_lambda_idle);
+        assert!(cfg.pulse_alpha_idle > 0.0 && cfg.pulse_beta_idle > 0.0);
+        assert!(cfg.pulse_nu_idle > 0.0 && cfg.pulse_nu_idle <= 1.5);
+        assert!(cfg.pulse_nu_wot > 0.0 && cfg.pulse_nu_wot <= 1.5);
+        assert!(cfg.pulse_lambda_idle > 0.0 && cfg.pulse_lambda_wot > 0.0);
+        assert!(cfg.cyl_bias_depth > 0.0 && cfg.cyl_bias_depth < 0.2);
         assert!(cfg.half_order_amplitudes.len() >= 3);
         assert!(cfg.pulse_burst_mix > 0.0);
         assert!(cfg.pulse_burst_tau_s > 0.0 && cfg.pulse_burst_tau_s < 0.005);
@@ -1255,23 +1348,34 @@ mod tests {
         );
     }
 
+    /// Escape hatch for tests that want to null the Phase 7b
+    /// pressure-release envelope: large α and tiny β (so
+    /// `E(φ) ≈ 1` across the entire cycle) and ν = 1 (no phase
+    /// bend). Leaves `λ` alone so the test can still control
+    /// spectral tilt if it wants to.
+    fn flatten_pulse_envelope(cfg: &mut IceConfig) {
+        cfg.pulse_alpha_idle = 200.0;
+        cfg.pulse_alpha_wot = 200.0;
+        cfg.pulse_beta_idle = 0.001;
+        cfg.pulse_beta_wot = 0.001;
+        cfg.pulse_nu_idle = 1.0;
+        cfg.pulse_nu_wot = 1.0;
+    }
+
     #[test]
-    fn default_preset_has_audible_firing_impulsiveness_at_idle() {
-        // The previous test scales harmonic amplitudes down so the
-        // final `tanh` is effectively linear — useful for *measuring*
-        // the envelope's contribution but it doesn't tell us whether
-        // a listener will hear it at default levels. This test runs
-        // the full default preset at idle and requires that the peak
-        // output is meaningfully above the RMS — i.e. the signal is
-        // impulsive rather than an always-saturated drone. Compare
-        // against a no-envelope reference built from the same preset.
+    fn default_preset_has_audible_pulse_impulsiveness_at_idle() {
+        // At idle the Phase 7b pressure-release pulse should make
+        // the harmonic stack distinctly impulsive: peak output
+        // meaningfully above the RMS. Compare against a flattened-
+        // pulse reference built from the same preset — with the
+        // envelope neutralised the signal should be smoother and
+        // have a smaller peak-to-average ratio.
         let mut on_cfg = IceConfig::i4_na();
         on_cfg.intake_mix = 0.0;
         on_cfg.mech_mix = 0.0;
         on_cfg.combustion_noise_mix = 0.0;
         let mut off_cfg = on_cfg.clone();
-        off_cfg.firing_env_peak = 1.0;
-        off_cfg.firing_env_floor = 1.0;
+        flatten_pulse_envelope(&mut off_cfg);
 
         let mut with_env = IceAdditiveSynth::new(on_cfg, SR);
         let mut without = IceAdditiveSynth::new(off_cfg, SR);
@@ -1305,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn firing_envelope_creates_impulsive_body_at_idle() {
+    fn pulse_envelope_creates_impulsive_body_at_idle() {
         // Isolate the harmonic stack by zeroing every noise voice and
         // disabling the exhaust wet/formant path. Also scale the
         // harmonic amplitudes right down so the internal body signal
@@ -1328,8 +1432,7 @@ mod tests {
         prep(&mut on_cfg);
         let mut off_cfg = IceConfig::i4_na();
         prep(&mut off_cfg);
-        off_cfg.firing_env_peak = 1.0;
-        off_cfg.firing_env_floor = 1.0;
+        flatten_pulse_envelope(&mut off_cfg);
 
         let mut with_env = IceAdditiveSynth::new(on_cfg, SR);
         let mut without = IceAdditiveSynth::new(off_cfg, SR);
@@ -1423,8 +1526,9 @@ mod tests {
         cfg.combustion_noise_mix = 0.0;
         cfg.pulse_burst_mix = 0.0;
         cfg.exhaust_wet = 0.0;
-        cfg.firing_env_peak = 1.0;
-        cfg.firing_env_floor = 1.0;
+        flatten_pulse_envelope(&mut cfg);
+        cfg.pulse_lambda_idle = 0.0;
+        cfg.pulse_lambda_wot = 0.0;
         cfg.amp_jitter_depth = 0.0;
         cfg.freq_jitter_depth = 0.0;
         cfg.waveshaper_asymmetry = 0.0;
@@ -1463,8 +1567,7 @@ mod tests {
         cfg.mech_mix = 0.0;
         cfg.combustion_noise_mix = 0.0;
         cfg.exhaust_wet = 0.0;
-        cfg.firing_env_peak = 1.0;
-        cfg.firing_env_floor = 1.0;
+        flatten_pulse_envelope(&mut cfg);
         cfg.amp_jitter_depth = 0.0;
         cfg.freq_jitter_depth = 0.0;
         cfg.waveshaper_asymmetry = 0.0;
@@ -1631,6 +1734,143 @@ mod tests {
         assert!(
             biased_firing_diff > flat_firing_diff * 3.0 && biased_firing_diff > 0.05,
             "cyl bias failed to break firing-period periodicity: biased={biased_firing_diff:.4} flat={flat_firing_diff:.4}"
+        );
+    }
+
+    #[test]
+    fn pressure_release_pulse_starts_at_zero_and_decays_by_end_of_cycle() {
+        // Phase 7b core claim: the closed-form pressure-release
+        // envelope `E(φ) = (1 − e^(−αφ)) · e^(−βφ)` is impulsive —
+        // it starts at exactly zero, rises to a peak very early in
+        // the firing cycle, and decays to near zero long before the
+        // next firing. Isolate a single integer harmonic so the
+        // measurement is dominated by the envelope shape rather
+        // than the harmonic sum.
+        let mut cfg = IceConfig::i4_na();
+        for a in cfg.harmonic_amplitudes.iter_mut() {
+            *a = 0.0;
+        }
+        cfg.harmonic_amplitudes[0] = 1.0;
+        cfg.half_order_amplitudes = vec![];
+        cfg.intake_mix = 0.0;
+        cfg.mech_mix = 0.0;
+        cfg.combustion_noise_mix = 0.0;
+        cfg.pulse_burst_mix = 0.0;
+        cfg.exhaust_wet = 0.0;
+        cfg.amp_jitter_depth = 0.0;
+        cfg.freq_jitter_depth = 0.0;
+        cfg.cyl_bias_depth = 0.0;
+        cfg.waveshaper_asymmetry = 0.0;
+        cfg.output_gain = 0.2;
+
+        let mut synth = IceAdditiveSynth::new(cfg, SR);
+        // I4 at 1200 rpm → firing period 1200 samples @ 48 kHz.
+        let rpm = 1200.0;
+        let period = 1200_usize;
+        let buf: Vec<f32> = (0..period).map(|_| synth.tick(rpm, WOT)).collect();
+
+        let (peak_idx, peak_val) =
+            buf.iter()
+                .enumerate()
+                .fold((0_usize, 0.0_f32), |(mi, mv), (i, &s)| {
+                    if s.abs() > mv.abs() {
+                        (i, s)
+                    } else {
+                        (mi, mv)
+                    }
+                });
+        let peak_abs = peak_val.abs();
+
+        // First sample: phase is advanced by `dp` before being
+        // sampled, so the output is not literally zero — but it is
+        // `O(dp²)` and therefore microscopically small relative to
+        // the cycle's peak. Assert the sample-0 value is under 5% of
+        // the peak, which comfortably covers the phase-offset
+        // startup without requiring an exact zero.
+        assert!(
+            buf[0].abs() < peak_abs * 0.05,
+            "pulse should start near 0, got {} (peak={peak_abs})",
+            buf[0]
+        );
+
+        // Peak should land in the first 40% of the cycle. At idle
+        // params (α=4, β=2) the envelope peaks at φ ≈ 0.275 rad →
+        // ~4.4% of `TAU`, which in samples is around index ~52. A
+        // threshold of 40% gives huge margin against per-harmonic
+        // sine phase wobble.
+        assert!(
+            peak_idx < period * 2 / 5,
+            "pulse peak too late in cycle: index={peak_idx} / {period}"
+        );
+
+        // Tail: last 10% of the cycle should be well below the peak.
+        let tail_start = period * 9 / 10;
+        let tail_peak = buf[tail_start..]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            tail_peak < peak_abs * 0.2,
+            "pulse tail not decaying: tail_peak={tail_peak:.4} cycle_peak={peak_abs:.4}"
+        );
+    }
+
+    #[test]
+    fn load_increases_pulse_energy_via_shape_alone() {
+        // Phase 7b: at load=1 the (α, β) pair shifts toward sharper
+        // attack and longer tail, which strictly raises the
+        // integral of E² over one cycle — the pulse carries more
+        // energy. Verify this in isolation: kill the level-floor
+        // interpolation so the *only* load-dependent mechanism left
+        // is the pulse shape itself, then compare RMS over one
+        // firing period. Peak amplitude is not used because it
+        // depends on sine-phase alignment with φ_mod, which is
+        // also load-dependent and can go either way.
+        let prep = |cfg: &mut IceConfig| {
+            for a in cfg.harmonic_amplitudes.iter_mut() {
+                *a = 0.0;
+            }
+            cfg.harmonic_amplitudes[0] = 1.0;
+            cfg.half_order_amplitudes = vec![];
+            cfg.intake_mix = 0.0;
+            cfg.mech_mix = 0.0;
+            cfg.combustion_noise_mix = 0.0;
+            cfg.pulse_burst_mix = 0.0;
+            cfg.exhaust_wet = 0.0;
+            cfg.amp_jitter_depth = 0.0;
+            cfg.freq_jitter_depth = 0.0;
+            cfg.cyl_bias_depth = 0.0;
+            cfg.waveshaper_asymmetry = 0.0;
+            // Remove level interpolation so pulse shape is the
+            // only load-dependent mechanism in the signal path.
+            cfg.harmonic_level_floor = 1.0;
+            cfg.output_gain = 0.1;
+        };
+
+        let mut cfg_idle = IceConfig::i4_na();
+        prep(&mut cfg_idle);
+        let cfg_wot = cfg_idle.clone();
+
+        let rpm = 1200.0;
+        let period = 1200_usize;
+
+        let mut synth_idle = IceAdditiveSynth::new(cfg_idle, SR);
+        let mut synth_wot = IceAdditiveSynth::new(cfg_wot, SR);
+
+        let rms_of = |s: &mut IceAdditiveSynth, load: f32| -> f64 {
+            let buf: Vec<f32> = (0..period).map(|_| s.tick(rpm, load)).collect();
+            signal_rms(&buf)
+        };
+        let idle_rms = rms_of(&mut synth_idle, COAST);
+        let wot_rms = rms_of(&mut synth_wot, WOT);
+
+        // Analytically: ∫E² dφ is ~0.083 at idle (α=4, β=2) and
+        // ~0.265 at WOT (α=7, β=1.2), so the pulse-only RMS ratio
+        // is ≈ sqrt(3.18) ≈ 1.78. Allow a 1.3× threshold to cover
+        // the sine harmonic-damping factor and the per-sample
+        // discretisation.
+        assert!(
+            wot_rms > idle_rms * 1.3,
+            "WOT pulse RMS should exceed idle by ≥1.3×: idle={idle_rms:.4} wot={wot_rms:.4}"
         );
     }
 
