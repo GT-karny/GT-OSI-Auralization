@@ -798,13 +798,17 @@ pub struct IceAdditiveSynth {
     load_smooth: f32,
     /// Per-sample IIR coefficient for `load_smooth`.
     load_smooth_alpha: f32,
-    /// Smoothed multiplier applied to the harmonic stack and the
-    /// pulse-burst voice. Tracks 1.0 normally and `dfco_harmonic_scale`
-    /// while in DFCO; the smoothing prevents a click at each state
-    /// transition.
-    dfco_gain_smooth: f32,
-    /// Per-sample IIR coefficient for `dfco_gain_smooth`.
-    dfco_gain_smooth_alpha: f32,
+    /// DFCO crossfade in `[0.0, 1.0]`: 0 = fully normal combustion,
+    /// 1 = fully in DFCO. Tracks a step function toward 1 while
+    /// `in_dfco` and toward 0 otherwise. Used as the blend weight
+    /// in a linear crossfade between the Phase 7b load-aware level
+    /// and the DFCO target level, so the two attenuation
+    /// mechanisms do not stack multiplicatively — an earlier bug
+    /// that dropped overrun audio to ~9% of WOT instead of the
+    /// intended `dfco_harmonic_scale`.
+    dfco_crossfade: f32,
+    /// Per-sample IIR coefficient for `dfco_crossfade`.
+    dfco_crossfade_alpha: f32,
     /// Current DFCO state, cached across the sample callback so that
     /// tests and diagnostics can inspect it. Also the gate for the
     /// crackle Poisson trigger.
@@ -911,7 +915,7 @@ impl IceAdditiveSynth {
             1.0 - (-1.0 / tau_samples).exp()
         };
         let load_smooth_alpha = alpha_from(DFCO_LOAD_SMOOTH_TAU_S);
-        let dfco_gain_smooth_alpha = alpha_from(DFCO_GAIN_SMOOTH_TAU_S);
+        let dfco_crossfade_alpha = alpha_from(DFCO_GAIN_SMOOTH_TAU_S);
         let crackle_tau_samples = (cfg.crackle_tau_s * sample_rate).max(1.0);
         let crackle_decay_coef = (-1.0 / crackle_tau_samples).exp();
         let crackle_bp = Biquad::bandpass_0db(cfg.crackle_center_hz, cfg.crackle_q, sample_rate);
@@ -979,8 +983,8 @@ impl IceAdditiveSynth {
             combustion_env,
             load_smooth: 0.0,
             load_smooth_alpha,
-            dfco_gain_smooth: 1.0,
-            dfco_gain_smooth_alpha,
+            dfco_crossfade: 0.0,
+            dfco_crossfade_alpha,
             in_dfco: false,
             crackle_divisor,
             crackle_decay_coef,
@@ -1035,14 +1039,16 @@ impl IceAdditiveSynth {
         {
             self.in_dfco = true;
         }
-        let dfco_gain_target = if self.in_dfco {
-            self.cfg.dfco_harmonic_scale
-        } else {
-            1.0
-        };
-        self.dfco_gain_smooth +=
-            self.dfco_gain_smooth_alpha * (dfco_gain_target - self.dfco_gain_smooth);
-        let dfco_gain = self.dfco_gain_smooth;
+        // Crossfade: 0 = fully normal combustion, 1 = fully in
+        // DFCO. Tracks a step toward `{0, 1}` with a 40 ms IIR so
+        // the transition does not click. This replaces the
+        // previous multiplicative `dfco_gain_smooth` approach,
+        // which stacked with the Phase 7b load-level floor and
+        // dropped overrun audio to ~9% of WOT (0.45 × 0.20)
+        // instead of the intended `dfco_harmonic_scale` ≈ 20%.
+        let dfco_target = if self.in_dfco { 1.0_f32 } else { 0.0_f32 };
+        self.dfco_crossfade += self.dfco_crossfade_alpha * (dfco_target - self.dfco_crossfade);
+        let dfco_crossfade = self.dfco_crossfade;
 
         // ---- Phase 7b pressure-release pulse over f_fire --------
         // A single phase accumulator drives the pulse primitive so
@@ -1142,16 +1148,20 @@ impl IceAdditiveSynth {
         }
         harmonic_sum += half_sum;
 
-        let level = self.cfg.harmonic_level_floor + (1.0 - self.cfg.harmonic_level_floor) * load;
-        // Final gating: the closed-form envelope, the cylinder's
-        // persistent bias (phase 7a), its per-cycle amplitude jitter,
-        // the load-level floor, and the Phase 7c DFCO gain smoother.
-        // During DFCO `dfco_gain` drops toward `dfco_harmonic_scale`
-        // (~0.20) so the pulse primitive goes near-silent, which is
-        // physically correct — there is no combustion during fuel
-        // cutoff.
+        // Phase 7b load-aware level (off-throttle floor → WOT). At
+        // full load = 1.0; off-throttle idle combustion = roughly
+        // `harmonic_level_floor`.
+        let level_normal =
+            self.cfg.harmonic_level_floor + (1.0 - self.cfg.harmonic_level_floor) * load;
+        // Linear crossfade between the Phase 7b level and the
+        // Phase 7c DFCO target. At `dfco_crossfade = 0` this is
+        // exactly `level_normal`; at `dfco_crossfade = 1` this is
+        // exactly `dfco_harmonic_scale`. No multiplicative stacking
+        // with the load-level floor.
+        let effective_level =
+            level_normal * (1.0 - dfco_crossfade) + self.cfg.dfco_harmonic_scale * dfco_crossfade;
         harmonic_sum *=
-            level * self.cyl_amp_mult[firing_cyl] * self.cyl_bias[firing_cyl] * e_phase * dfco_gain;
+            effective_level * self.cyl_amp_mult[firing_cyl] * self.cyl_bias[firing_cyl] * e_phase;
 
         // ---- Exhaust: feedback comb → parallel formant bank ----
         let comb_out = self.exhaust_comb.process(harmonic_sum);
@@ -1183,12 +1193,16 @@ impl IceAdditiveSynth {
         for &e in self.cyl_pulse_env[..n_cyl].iter() {
             burst_env_sum += e;
         }
-        // DFCO gain applies to the combustion pulse burst for the
-        // same reason it applies to the harmonic stack — the "pop"
-        // of each cylinder firing is combustion-driven, so it
-        // vanishes in fuel cutoff.
-        let burst =
-            burst_bp * burst_env_sum * self.cfg.pulse_burst_mix * (0.30 + 0.70 * load) * dfco_gain;
+        // Same crossfade approach as the harmonic stack: the
+        // Phase 6c load ramp (`0.30 + 0.70 * load`) is blended
+        // toward the Phase 7c DFCO target via `dfco_crossfade`
+        // instead of being multiplied by a DFCO gain. During
+        // sustained DFCO the effective level is exactly
+        // `dfco_harmonic_scale`, not the product of the two.
+        let burst_level_normal = 0.30 + 0.70 * load;
+        let burst_effective_level = burst_level_normal * (1.0 - dfco_crossfade)
+            + self.cfg.dfco_harmonic_scale * dfco_crossfade;
+        let burst = burst_bp * burst_env_sum * self.cfg.pulse_burst_mix * burst_effective_level;
         let pulse_decay = self.pulse_burst_decay_coef;
         for e in self.cyl_pulse_env[..n_cyl].iter_mut() {
             *e *= pulse_decay;
