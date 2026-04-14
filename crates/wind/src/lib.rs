@@ -173,7 +173,14 @@ impl WindNoiseConfig {
             cutoff_at_reference_hz: 6000.0,
             reference_speed_mps: 30.0, // ≈ 108 km/h
             amplitude_exponent: 3.0,
-            level_at_reference: 0.35,
+            // Calibrated against the 4-wheel road path: after √2 source
+            // summation and the 1/0.6 A-pillar distance gain, this lands
+            // wind ~5 dB below road at 100 km/h, matching published
+            // cabin-SPL ratios (Genuit S&V 2009; Braasch & Fels Acta
+            // Acustica 2022). A higher value is also perceptually louder
+            // than it looks because pink-noise wind is A-weighted ~5 dB
+            // above the brown-noise road voice at equal linear RMS.
+            level_at_reference: 0.15,
             buffeting_hz: 18.0,
             buffeting_depth: 0.05,
             onset_speed_mps: 3.0,
