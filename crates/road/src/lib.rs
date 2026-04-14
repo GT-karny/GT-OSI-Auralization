@@ -200,6 +200,29 @@ const TREAD_PITCH_SEQUENCE: [f32; 8] = [0.93, 1.07, 0.90, 1.10, 0.97, 1.03, 0.87
 // Public API
 // =====================================================================
 
+/// Which corner of the car a road-noise source sits at. Used by
+/// [`RoadNoiseConfig::compact_car_for_wheel`] to derive per-position
+/// filter parameters that capture the front/rear transmission-path
+/// differences a listener uses to localise tyre noise by timbre,
+/// on top of whatever directional cues the HRTF spatializer
+/// provides (HRTF itself does not change timbre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WheelRole {
+    FrontLeft,
+    FrontRight,
+    RearLeft,
+    RearRight,
+}
+
+impl WheelRole {
+    /// `true` if the wheel is in front of the driver, `false` if
+    /// behind. Used to switch between the two transmission-path
+    /// parameter sets without spelling out every field.
+    pub fn is_front(self) -> bool {
+        matches!(self, WheelRole::FrontLeft | WheelRole::FrontRight)
+    }
+}
+
 /// Static configuration for a single tire / road noise source.
 #[derive(Debug, Clone)]
 pub struct RoadNoiseConfig {
@@ -253,6 +276,31 @@ pub struct RoadNoiseConfig {
     pub tread_resonator_q: f32,
     /// Mix level of the tread impact voice in the final sum.
     pub tread_impact_mix: f32,
+    /// Starting index into [`TREAD_PITCH_SEQUENCE`] for this source.
+    /// All four tires on a real car share the same pitch pattern
+    /// (same tire brand/model) but start it at an independent
+    /// rotational angle — different starts capture that phase
+    /// offset without changing the mean-period behaviour. Values
+    /// `>= 8` are taken modulo the sequence length.
+    pub tread_pitch_start_idx: usize,
+
+    /// Centre frequency (Hz) of the wheel-house cavity peaking EQ.
+    /// Each wheel well acts as a partial open cavity bounded by
+    /// the inner fender liner, the tire, and the chassis floor,
+    /// with a first resonance in the 120–220 Hz range depending
+    /// on shape and opening (Genuit S&V 2009). Front and rear
+    /// wells are geometrically different, so
+    /// [`RoadNoiseConfig::compact_car_for_wheel`] tunes this per
+    /// wheel. Stacks with the tire cavity (220 Hz) and the body
+    /// resonator bank on the engine path.
+    pub wheel_cavity_hz: f32,
+    /// Q of the wheel-house cavity peak.
+    pub wheel_cavity_q: f32,
+    /// Gain (dB) of the wheel-house cavity peak. `0.0` defeats
+    /// the stage entirely (biquad becomes identity) — this is
+    /// what [`RoadNoiseConfig::compact_car`] uses to keep the
+    /// position-agnostic preset at its Phase 11 behaviour.
+    pub wheel_cavity_gain_db: f32,
 
     /// Centre frequency of the horn-effect peaking EQ (Hz). The
     /// wedge-shaped gap between tire and road behaves as an acoustic
@@ -338,6 +386,18 @@ impl RoadNoiseConfig {
             // level_at_reference kicks in — 0.18 leaves the tread
             // clearly audible without stomping on the brown rumble.
             tread_impact_mix: 0.18,
+            // Position-agnostic default. Callers that know which
+            // corner of the car a source represents should use
+            // `compact_car_for_wheel` to get a per-role start idx.
+            tread_pitch_start_idx: 0,
+
+            // Position-agnostic default: identity (no coloration).
+            // `compact_car_for_wheel` overrides these for a real
+            // car; this lets tests that use `compact_car` stay on
+            // a known, position-independent baseline.
+            wheel_cavity_hz: 165.0,
+            wheel_cavity_q: 2.5,
+            wheel_cavity_gain_db: 0.0,
 
             speed_exponent: 1.4,
             reference_speed_mps: 25.0, // ≈ 90 km/h
@@ -361,6 +421,49 @@ impl RoadNoiseConfig {
             cabin_tl_q: 0.707,
         }
     }
+
+    /// Compact-car preset parameterised by which corner of the car
+    /// the source sits at. Starts from [`Self::compact_car`] and
+    /// overrides three groups of fields:
+    ///
+    /// - **Cabin TL cutoff**: front wheels route through the
+    ///   footwell and dash (short acoustic path, ~600 Hz cutoff),
+    ///   rear wheels route through the rear floor and parcel shelf
+    ///   (long path, more structural damping, ~350 Hz cutoff). This
+    ///   is the dominant front/rear timbre cue — rears sound
+    ///   noticeably darker and more mid-low biased even to a
+    ///   listener who cannot localise the source direction.
+    /// - **Wheel-house cavity peak**: each wheel-well is a partial
+    ///   open cavity with its own first resonance. Front wells are
+    ///   geometrically smaller (tighter around the wheel) so their
+    ///   peak sits a little higher (~180 Hz) than the rear
+    ///   wells (~150 Hz). +4 dB broad Q=2.5 matches the wheel-
+    ///   well coloration reported in Genuit (S&V 2009).
+    /// - **Tread pitch start index**: all four tires on a real car
+    ///   share the same pitch pattern but start at independent
+    ///   rotational phases. Spaced by 2 across the 8-element
+    ///   sequence so adjacent corners do not lock in phase.
+    ///
+    /// Every other field is inherited unchanged from `compact_car`.
+    pub fn compact_car_for_wheel(role: WheelRole) -> Self {
+        let mut cfg = Self::compact_car();
+        if role.is_front() {
+            cfg.cabin_tl_cutoff_hz = 600.0;
+            cfg.wheel_cavity_hz = 180.0;
+        } else {
+            cfg.cabin_tl_cutoff_hz = 350.0;
+            cfg.wheel_cavity_hz = 150.0;
+        }
+        cfg.wheel_cavity_q = 2.5;
+        cfg.wheel_cavity_gain_db = 4.0;
+        cfg.tread_pitch_start_idx = match role {
+            WheelRole::FrontLeft => 0,
+            WheelRole::FrontRight => 2,
+            WheelRole::RearLeft => 4,
+            WheelRole::RearRight => 6,
+        };
+        cfg
+    }
 }
 
 /// A single wheel's road-noise source. Construct with
@@ -383,6 +486,7 @@ pub struct RoadNoiseSource {
     samples_until_next_impact: f32,
     pitch_idx: usize,
 
+    wheel_cavity_eq: Biquad,
     horn_eq: Biquad,
     cabin_tl_lpf: Biquad,
 }
@@ -392,6 +496,12 @@ impl RoadNoiseSource {
         let cavity_bpf = Biquad::bandpass_0db(cfg.tire_cavity_hz, cfg.tire_cavity_q, sample_rate);
         let tread_resonator =
             Biquad::bandpass_0db(cfg.tread_resonator_hz, cfg.tread_resonator_q, sample_rate);
+        let wheel_cavity_eq = Biquad::peaking_eq(
+            cfg.wheel_cavity_hz,
+            cfg.wheel_cavity_q,
+            cfg.wheel_cavity_gain_db,
+            sample_rate,
+        );
         let horn_eq = Biquad::peaking_eq(
             cfg.horn_effect_hz,
             cfg.horn_effect_q,
@@ -425,6 +535,7 @@ impl RoadNoiseSource {
         };
 
         Self {
+            pitch_idx: cfg.tread_pitch_start_idx % TREAD_PITCH_SEQUENCE.len(),
             cfg,
             rng: XorShift32::new(seed),
             sample_rate,
@@ -433,7 +544,7 @@ impl RoadNoiseSource {
             tread_resonator,
             impact_scale,
             samples_until_next_impact: 0.0,
-            pitch_idx: 0,
+            wheel_cavity_eq,
             horn_eq,
             cabin_tl_lpf,
         }
@@ -493,10 +604,16 @@ impl RoadNoiseSource {
             + cavity * self.cfg.tire_cavity_mix
             + tread_ring * self.cfg.tread_impact_mix;
 
+        // Wheel-house cavity coloration — the partial open cavity
+        // between the fender liner and the chassis floor adds a
+        // broad 120–220 Hz peak specific to each wheel position.
+        // Identity when `wheel_cavity_gain_db == 0.0`.
+        let well_colored = self.wheel_cavity_eq.process(mixed);
+
         // C1 horn effect — +6 dB at ~1.5 kHz before any cabin-side
         // attenuation (Graf et al. 2002). Emphasises the broadband
         // initial transient of each tread impact.
-        let horn_boosted = self.horn_eq.process(mixed);
+        let horn_boosted = self.horn_eq.process(well_colored);
 
         // Mass-law cabin transmission loss — removes the tread-band
         // energy above ~500 Hz that was masking the engine at cruise.
@@ -591,6 +708,81 @@ mod tests {
         }
         let r = rms(&buf);
         assert!(r > 0.005, "tread impact train RMS too low: {r:.5}");
+    }
+
+    #[test]
+    fn wheel_role_presets_differ_between_front_and_rear() {
+        let fl = RoadNoiseConfig::compact_car_for_wheel(WheelRole::FrontLeft);
+        let rl = RoadNoiseConfig::compact_car_for_wheel(WheelRole::RearLeft);
+        // Front wheels route through a shorter, brighter path →
+        // higher cabin TL cutoff. Wheel-house cavities in front
+        // are smaller → higher resonance.
+        assert!(
+            fl.cabin_tl_cutoff_hz > rl.cabin_tl_cutoff_hz,
+            "front cabin TL cutoff should be above rear: fl={}, rl={}",
+            fl.cabin_tl_cutoff_hz,
+            rl.cabin_tl_cutoff_hz,
+        );
+        assert!(
+            fl.wheel_cavity_hz > rl.wheel_cavity_hz,
+            "front wheel-well should resonate higher than rear: fl={}, rl={}",
+            fl.wheel_cavity_hz,
+            rl.wheel_cavity_hz,
+        );
+        // Every corner starts the pitch sequence at a different
+        // index so adjacent corners do not phase-lock.
+        let fr = RoadNoiseConfig::compact_car_for_wheel(WheelRole::FrontRight);
+        let rr = RoadNoiseConfig::compact_car_for_wheel(WheelRole::RearRight);
+        let idxs = [
+            fl.tread_pitch_start_idx,
+            fr.tread_pitch_start_idx,
+            rl.tread_pitch_start_idx,
+            rr.tread_pitch_start_idx,
+        ];
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(
+                    idxs[i], idxs[j],
+                    "corners {i} and {j} share the same pitch start index"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_role_produces_audibly_different_output_front_vs_rear() {
+        // Sanity check: the front preset should produce a
+        // noticeably different RMS at cruise than the rear,
+        // because the rear has a much tighter cabin TL cutoff
+        // (350 vs 600 Hz). Exact ratio depends on the mix, but
+        // it must not be 1.0.
+        let mut src_f = RoadNoiseSource::new(
+            RoadNoiseConfig::compact_car_for_wheel(WheelRole::FrontLeft),
+            SR,
+            0xC0FFEE,
+        );
+        let mut src_r = RoadNoiseSource::new(
+            RoadNoiseConfig::compact_car_for_wheel(WheelRole::RearLeft),
+            SR,
+            0xC0FFEE,
+        );
+        for _ in 0..4096 {
+            src_f.tick(16.67);
+            src_r.tick(16.67);
+        }
+        let mut buf_f = Vec::with_capacity(SR as usize);
+        let mut buf_r = Vec::with_capacity(SR as usize);
+        for _ in 0..SR as usize {
+            buf_f.push(src_f.tick(16.67));
+            buf_r.push(src_r.tick(16.67));
+        }
+        let rf = rms(&buf_f);
+        let rr = rms(&buf_r);
+        let rel_diff = (rf - rr).abs() / rf.max(rr).max(1e-9);
+        assert!(
+            rel_diff > 0.05,
+            "front/rear presets not audibly different: front={rf:.5}, rear={rr:.5}"
+        );
     }
 
     #[test]

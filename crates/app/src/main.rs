@@ -23,7 +23,7 @@ use cabin::{CabinConfig, CabinFilter};
 use clap::Parser;
 use osi_client::{osi3, GroundTruthServiceClient, HostVehicleDataServiceClient};
 use powertrain::{IceAdditiveSynth, IceConfig};
-use road::{RoadNoiseConfig, RoadNoiseSource};
+use road::{RoadNoiseConfig, RoadNoiseSource, WheelRole};
 use scene::SceneState;
 use spatializer::{NullSpatializer, SourcePosition, Spatializer, SyntheticBinauralHrtf};
 use tokio_stream::StreamExt;
@@ -62,6 +62,16 @@ fn wheel_positions() -> [SourcePosition; 4] {
 }
 
 const WHEEL_SEEDS: [u32; 4] = [0x01A1_5EED, 0x02B2_5EED, 0x03C3_5EED, 0x04D4_5EED];
+
+/// Corner-of-car role for each wheel slot, in the same order as
+/// [`wheel_positions`] and `WHEEL_SEEDS`. Drives per-wheel cabin
+/// TL cutoff, wheel-house cavity resonance, and tread pitch phase.
+const WHEEL_ROLES: [WheelRole; 4] = [
+    WheelRole::FrontLeft,
+    WheelRole::FrontRight,
+    WheelRole::RearLeft,
+    WheelRole::RearRight,
+];
 
 /// Left / right A-pillar source positions for the wind-noise voices.
 fn wind_positions() -> [SourcePosition; 2] {
@@ -212,7 +222,11 @@ impl AudioBridge {
             // contributing (summed equally to L/R).
             let wheels = wheel_positions();
             let mut road_sources: [RoadNoiseSource; 4] = std::array::from_fn(|i| {
-                RoadNoiseSource::new(RoadNoiseConfig::compact_car(), sr, WHEEL_SEEDS[i])
+                RoadNoiseSource::new(
+                    RoadNoiseConfig::compact_car_for_wheel(WHEEL_ROLES[i]),
+                    sr,
+                    WHEEL_SEEDS[i],
+                )
             });
             let mut road_spatials: [Box<dyn Spatializer>; 4] = if spatial_enabled {
                 std::array::from_fn(|i| {

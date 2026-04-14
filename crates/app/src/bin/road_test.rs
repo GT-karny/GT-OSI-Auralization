@@ -14,7 +14,7 @@
 use anyhow::Result;
 use audio_engine::AudioEngine;
 use clap::Parser;
-use road::{RoadNoiseConfig, RoadNoiseSource};
+use road::{RoadNoiseConfig, RoadNoiseSource, WheelRole};
 use spatializer::{SourcePosition, Spatializer, SyntheticBinauralHrtf};
 use std::time::Duration;
 use tracing::info;
@@ -73,6 +73,13 @@ fn wheel_positions() -> [SourcePosition; 4] {
 
 const WHEEL_SEEDS: [u32; 4] = [0x01A1_5EED, 0x02B2_5EED, 0x03C3_5EED, 0x04D4_5EED];
 
+const WHEEL_ROLES: [WheelRole; 4] = [
+    WheelRole::FrontLeft,
+    WheelRole::FrontRight,
+    WheelRole::RearLeft,
+    WheelRole::RearRight,
+];
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -101,7 +108,11 @@ fn main() -> Result<()> {
         let inv_sr = 1.0 / sr;
 
         let mut sources: [RoadNoiseSource; 4] = std::array::from_fn(|i| {
-            RoadNoiseSource::new(RoadNoiseConfig::compact_car(), sr, WHEEL_SEEDS[i])
+            RoadNoiseSource::new(
+                RoadNoiseConfig::compact_car_for_wheel(WHEEL_ROLES[i]),
+                sr,
+                WHEEL_SEEDS[i],
+            )
         });
         let wheels = wheel_positions();
         let mut spatials: [SyntheticBinauralHrtf; 4] = std::array::from_fn(|i| {
