@@ -283,21 +283,37 @@ impl CabinConfig {
                     q: 0.9,
                     gain_db: 6.0,
                 },
-                // Deep mid scoop — carpet / upholstery absorption.
+                // Phase 8d: 700 Hz scoop relaxed −5 dB → −2 dB.
+                // The −5 dB cut was notching out Dupré *Acta
+                // Acustica* 2023's 750 Hz "naturalness formant" and
+                // the Xu *JEGTP* 2016 500–800 Hz valvetrain band.
                 EqStage::Peak {
                     freq_hz: 700.0,
                     q: 0.8,
-                    gain_db: -5.0,
+                    gain_db: -2.0,
                 },
-                // Additional mid-high cut — glass / headlining.
+                // Phase 8d: 1500 Hz cut relaxed −3 dB → −1 dB. 1500
+                // Hz sits inside the Chen & Randall piston-slap
+                // perception band and the Wang 2015 oil-pan
+                // radiator region. A strong cut here erased the
+                // entire mid-band loudness peak (NVH Loudness
+                // 2016 places it at 1300–2000 Hz).
                 EqStage::Peak {
                     freq_hz: 1500.0,
                     q: 1.0,
-                    gain_db: -3.0,
+                    gain_db: -1.0,
                 },
-                // Aggressive treble rolloff: "windows up" feel.
+                // Phase 8d: LP raised 3 kHz → 5.5 kHz so Phase 8a's
+                // 2300/3200/4500 Hz body modes and Phase 8c's mech
+                // bandpass upper edge are actually audible through
+                // the cabin path. "Sharpness" in the 1–5 kHz band
+                // is the single most-correlated psychoacoustic
+                // parameter for "refined / powerful" engine
+                // perception (Heo *Applied Sciences* 2019; Cha
+                // *Applied Acoustics* 2018); it cannot be produced
+                // with a 3 kHz brick wall.
                 EqStage::LowPass {
-                    freq_hz: 3000.0,
+                    freq_hz: 5500.0,
                     q: 0.707,
                 },
             ],
@@ -479,6 +495,82 @@ mod tests {
         assert!(
             diff_rms > 0.01,
             "cabin chain barely alters input: diff_rms={diff_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn cabin_eq_gain_at_target_frequencies() {
+        // Phase 8d: steady-state sine probe at each target frequency
+        // to verify the relaxed EQ notches and the raised low-pass
+        // corner. Probe the EQ chain *in isolation* — the reverb
+        // and structural-LP dry paths are disabled so the test
+        // measures only the cascaded biquad response, which can
+        // then be held to tight tolerances. (Adjacent filter skirts
+        // still overlap slightly, so the tolerances widen a touch
+        // around the peaking notches where the 700 / 1500 Hz
+        // filters interact.)
+        fn probe(freq_hz: f32) -> f32 {
+            let mut cfg = CabinConfig::compact_car();
+            cfg.reverb_wet = 0.0;
+            cfg.structural_mix = 0.0;
+            let mut cabin = CabinFilter::new(cfg, SR);
+            let warmup = (SR * 0.05) as usize;
+            let samples = (SR * 0.2) as usize;
+            for i in 0..warmup {
+                let s = (TAU * freq_hz * i as f32 / SR).sin();
+                let _ = cabin.process(s);
+            }
+            let mut in_sq: f64 = 0.0;
+            let mut out_sq: f64 = 0.0;
+            for i in 0..samples {
+                let t = (warmup + i) as f32 / SR;
+                let s = (TAU * freq_hz * t).sin();
+                let y = cabin.process(s);
+                in_sq += (s as f64) * (s as f64);
+                out_sq += (y as f64) * (y as f64);
+            }
+            let in_rms = (in_sq / samples as f64).sqrt();
+            let out_rms = (out_sq / samples as f64).sqrt();
+            (20.0 * (out_rms / in_rms).log10()) as f32
+        }
+
+        let g100 = probe(100.0);
+        let g700 = probe(700.0);
+        let g1500 = probe(1500.0);
+        let g5500 = probe(5500.0);
+        let g10k = probe(10_000.0);
+
+        // 100 Hz: peaking boost target +6 dB.
+        assert!(
+            (g100 - 6.0).abs() < 2.0,
+            "100 Hz gain {g100:.2} dB off target +6"
+        );
+        // 700 Hz: Phase 8d relaxed scoop from −5 → −2 dB. The
+        // 1500 Hz notch (Q=1.0) has a skirt that bleeds ~0.5 dB
+        // into the 700 Hz probe, so tolerance widens to ±2.5.
+        assert!(
+            (g700 - -2.0).abs() < 2.5,
+            "700 Hz gain {g700:.2} dB off relaxed notch target −2"
+        );
+        // 1500 Hz: Phase 8d relaxed cut from −3 → −1 dB. Same
+        // skirt-interaction caveat.
+        assert!(
+            (g1500 - -1.0).abs() < 2.0,
+            "1500 Hz gain {g1500:.2} dB off relaxed notch target −1"
+        );
+        // 5500 Hz: new LP corner (was 3 kHz). Butterworth Q=0.707
+        // gives −3 dB at the corner; the probe should land in the
+        // −1…−6 dB range.
+        assert!(
+            g5500 > -6.5 && g5500 < -0.5,
+            "5500 Hz gain {g5500:.2} dB off LP corner target −3 ± 2.5"
+        );
+        // 10 kHz: beyond the LP corner; 12 dB/oct skirt puts it at
+        // ≥ −12 dB, conservative assertion at < −9 to avoid flaky
+        // edge effects.
+        assert!(
+            g10k < -9.0,
+            "10 kHz gain {g10k:.2} dB; Phase 8d LP rolloff not taking effect"
         );
     }
 }
