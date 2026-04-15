@@ -70,6 +70,14 @@ struct Args {
     /// `--rpm 5000 --load 1.0 --lift-after-secs 3 --seconds 10`.
     #[arg(long)]
     lift_after_secs: Option<f32>,
+
+    /// Phase 10 A/B. When set, the integer harmonic stack is
+    /// replaced by the impulse-excited modal bandpass bank. Used to
+    /// compare "continuous sine additive" vs "parallel bandpass
+    /// modal" synthesis side by side. The half-order sub-integers
+    /// stay on the sine path in either mode (v1 scope).
+    #[arg(long, default_value_t = false)]
+    modal: bool,
 }
 
 fn main() -> Result<()> {
@@ -90,6 +98,7 @@ fn main() -> Result<()> {
         gain = args.gain,
         load = args.load,
         fixed_load = args.fixed_load,
+        modal = args.modal,
         "starting ice test"
     );
 
@@ -100,9 +109,11 @@ fn main() -> Result<()> {
     let fixed_load = args.load.clamp(0.0, 1.0);
     let fixed_load_mode = args.fixed_load || !args.sweep;
     let lift_after_secs = args.lift_after_secs;
+    let use_modal_bank = args.modal;
 
     let engine = AudioEngine::start(move |cfg| {
-        let preset = IceConfig::i4_na();
+        let mut preset = IceConfig::i4_na();
+        preset.use_modal_harmonic_bank = use_modal_bank;
         let idle = preset.idle_rpm;
         let redline = preset.redline_rpm;
         let mut synth = IceAdditiveSynth::new(preset, cfg.sample_rate as f32);

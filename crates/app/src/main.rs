@@ -158,6 +158,14 @@ struct Args {
     /// flooding the terminal at 120 Hz OSI rates.
     #[arg(long, default_value_t = 30)]
     log_every: usize,
+
+    /// Phase 10 A/B. When set, the integer harmonic stack in the ICE
+    /// synth is replaced by the impulse-excited modal bandpass bank
+    /// (see `IceConfig::use_modal_harmonic_bank`). Used for live
+    /// comparison of "continuous sine additive" vs "parallel bandpass
+    /// modal" synthesis while driven by esmini OSI frames.
+    #[arg(long, default_value_t = false)]
+    modal: bool,
 }
 
 /// Bridge between the control-thread scene loop and the RT audio
@@ -182,6 +190,7 @@ impl AudioBridge {
         road_gain: f32,
         wind_enabled: bool,
         wind_gain: f32,
+        use_modal_harmonic_bank: bool,
     ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
         // Default throttle to a low-idle load so the engine has some
@@ -196,7 +205,9 @@ impl AudioBridge {
 
         let engine = AudioEngine::start(move |cfg| {
             let sr = cfg.sample_rate as f32;
-            let mut synth = IceAdditiveSynth::new(IceConfig::i4_na(), sr);
+            let mut ice_cfg = IceConfig::i4_na();
+            ice_cfg.use_modal_harmonic_bank = use_modal_harmonic_bank;
+            let mut synth = IceAdditiveSynth::new(ice_cfg, sr);
             let mut cabin: Option<CabinFilter> = if cabin_enabled {
                 Some(CabinFilter::new(CabinConfig::compact_car(), sr))
             } else {
@@ -363,6 +374,7 @@ async fn main() -> Result<()> {
             args.road_gain,
             !args.no_wind,
             args.wind_gain,
+            args.modal,
         ) {
             Ok(bridge) => {
                 let r = bridge.engine.resolved();

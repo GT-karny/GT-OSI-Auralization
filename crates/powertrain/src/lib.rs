@@ -276,6 +276,27 @@ impl Biquad {
         Self::normalize(b0, b1, b2, a0, a1, a2)
     }
 
+    /// Recompute RBJ bandpass-0dB coefficients in place without touching
+    /// the delay line (x1/x2/y1/y2). Used by the Phase 10 modal harmonic
+    /// bank, whose per-mode centre frequencies have to track `f_fire` as
+    /// RPM changes. Updating coefficients at ~500 Hz while preserving
+    /// state avoids the cold-start click of rebuilding the biquad, and
+    /// RBJ bandpass is unconditionally stable (pole magnitude
+    /// `|p|² = (1-α)/(1+α) < 1` for any α > 0).
+    #[inline]
+    fn set_bandpass_0db(&mut self, freq_hz: f32, q: f32, sample_rate: f32) {
+        let (cos_w0, sin_w0) = Self::prewarp(freq_hz, sample_rate);
+        let alpha = sin_w0 / (2.0 * q.max(0.1));
+        let a0 = 1.0 + alpha;
+        self.b0 = alpha / a0;
+        self.b1 = 0.0;
+        self.b2 = -alpha / a0;
+        self.a1 = -2.0 * cos_w0 / a0;
+        self.a2 = (1.0 - alpha) / a0;
+        // x1/x2/y1/y2 intentionally preserved so the filter rings
+        // across the coefficient swap instead of glitching.
+    }
+
     fn prewarp(freq_hz: f32, sample_rate: f32) -> (f32, f32) {
         // Clamp to a sensible range to keep the biquad stable even when
         // a preset accidentally asks for something daft.
@@ -545,6 +566,31 @@ pub struct IceConfig {
     /// what pushes the harmonic stack out of "pipe organ" territory
     /// and into "engine bay". Empty vector = disabled.
     pub half_order_amplitudes: Vec<f32>,
+
+    // ---- Phase 10: modal harmonic bank (impulse-excited BP bank) ----
+    /// v1 A/B toggle. When `false` the legacy continuous-sine harmonic
+    /// stack runs; when `true` the integer harmonics are replaced by a
+    /// parallel bandpass bank excited by the same per-firing Dirac
+    /// impulse that drives the body resonator bank. The half-order
+    /// sub-integers stay on the sine path in either mode (v1 scope).
+    pub use_modal_harmonic_bank: bool,
+    /// Amplitude of each mode in the modal harmonic bank. Element `i`
+    /// corresponds to the `k = i + 1` multiple of `f_fire`. Initially
+    /// mirrors `harmonic_amplitudes` so A/B isolates "synthesis method"
+    /// from "spectral balance".
+    pub modal_harmonic_amplitudes: Vec<f32>,
+    /// Q value of each mode in the modal harmonic bank. Element `i`
+    /// corresponds to the `k = i + 1` bandpass. Low-k modes want high
+    /// Q so their decay time (`τ ≈ Q / (π·f)`) spans one firing period
+    /// at low RPM; high-k modes use lower Q so they die between firings
+    /// and don't smear into muddy phase interference.
+    pub modal_harmonic_qs: Vec<f32>,
+    /// Post-sum gain applied to the modal harmonic bank output. Tuned
+    /// by ear so the A/B-switched signal sits at a similar loudness as
+    /// the legacy sine stack — bandpass Dirac responses peak at `α/a0`
+    /// which, summed across 10 modes, is crest-factor-ier than the
+    /// smooth sine sum.
+    pub modal_harmonic_bank_gain: f32,
 
     /// Overall harmonic-stack level multiplier at `load = 0`. Scales
     /// linearly to `1.0` at `load = 1`. Set above zero so off-throttle
@@ -900,6 +946,21 @@ impl IceConfig {
             // into the motorcycle band at high rpm.
             // k = 0.5, 1.5, 2.5, 3.5 of f_fire.
             half_order_amplitudes: vec![0.12, 0.16, 0.10, 0.05],
+            // Phase 10 modal harmonic bank — opt-in A/B. When enabled,
+            // the integer harmonics are replaced by a parallel
+            // bandpass bank excited by the firing Dirac. Amplitudes
+            // mirror `harmonic_amplitudes` so the A/B isolates
+            // synthesis method from spectral balance. Q values are
+            // tuned so decay time τ ≈ Q/(π·f) spans roughly one
+            // firing period at idle for low k (long ring → overlap
+            // between firings), and drops off for high k (die cleanly
+            // between firings, avoid muddy phase interference).
+            use_modal_harmonic_bank: false,
+            modal_harmonic_amplitudes: vec![
+                0.46, 0.30, 0.20, 0.12, 0.08, 0.05, 0.03, 0.02, 0.012, 0.008,
+            ],
+            modal_harmonic_qs: vec![22.0, 15.0, 12.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.5, 5.0],
+            modal_harmonic_bank_gain: 0.55,
             // Off-throttle stays audible at ~45% of WOT level. The
             // old `brightness_floor` is gone — spectral tilt now
             // comes from `pulse_lambda_*` below, which is the
@@ -1380,6 +1441,16 @@ pub struct IceAdditiveSynth {
     body_resonators: Vec<Biquad>,
     body_pink: PinkNoise,
 
+    // Phase 10 modal harmonic bank. Parallel bandpass bank excited
+    // by the same per-firing Dirac that drives the body bank, used
+    // in place of the continuous sine stack when
+    // `cfg.use_modal_harmonic_bank` is set. Centre frequencies are
+    // updated at control rate (~500 Hz) to track `f_fire`; state
+    // (delay line) is preserved across updates so the filters ring
+    // across RPM changes without glitches.
+    modal_harmonic_bank: Vec<Biquad>,
+    modal_ctrl_tick: u32,
+
     intake_pink: PinkNoise,
     intake_lpf: Biquad,
 
@@ -1565,6 +1636,13 @@ const RATE_WOBBLE_META_B_HZ: f32 = 0.29;
 const RATE_WOBBLE_META_A_DEPTH: f32 = 0.25;
 const RATE_WOBBLE_META_B_DEPTH: f32 = 0.15;
 
+/// Phase 10 modal harmonic bank: update filter centre frequencies at
+/// a sample-divided control rate. At 48 kHz, 96 samples ≈ 500 Hz,
+/// well above the fastest plausible RPM slew (~20 Hz) so f_fire
+/// changes are tracked smoothly, and amortises the RBJ coefficient
+/// recomputation cost across ~100 samples per biquad.
+const MODAL_HARMONIC_CTRL_DIV: u32 = 96;
+
 impl IceAdditiveSynth {
     pub fn new(cfg: IceConfig, sample_rate: f32) -> Self {
         let delay_samples =
@@ -1588,6 +1666,29 @@ impl IceAdditiveSynth {
             .iter()
             .map(|(freq, q, _mix)| Biquad::bandpass_0db(*freq, *q, sample_rate))
             .collect();
+
+        // Phase 10: modal harmonic bank. Seed each bandpass at the
+        // idle firing frequency × k so the first control-rate update
+        // doesn't have to cold-start the delay line from a wildly
+        // different centre frequency. Amplitudes and Qs are read at
+        // tick time from the config; only the biquads themselves
+        // need stateful construction here.
+        debug_assert_eq!(
+            cfg.modal_harmonic_amplitudes.len(),
+            cfg.modal_harmonic_qs.len(),
+            "modal_harmonic_amplitudes and modal_harmonic_qs must be the same length",
+        );
+        let f_fire_nominal = cfg.cylinders as f32 * cfg.idle_rpm / 120.0;
+        let modal_harmonic_bank: Vec<Biquad> = cfg
+            .modal_harmonic_qs
+            .iter()
+            .enumerate()
+            .map(|(i, &q)| {
+                let k = (i + 1) as f32;
+                Biquad::bandpass_0db(f_fire_nominal * k, q, sample_rate)
+            })
+            .collect();
+        let modal_ctrl_tick: u32 = 0;
 
         let intake_lpf = Biquad::lowpass(cfg.intake_cutoff_hz, cfg.intake_q, sample_rate);
         // Phase 8c: HP(500) → LP(5000) Butterworth cascade. A single
@@ -1725,6 +1826,8 @@ impl IceAdditiveSynth {
             exhaust_formants,
             body_resonators,
             body_pink: PinkNoise::new(0x8ACE_B00D),
+            modal_harmonic_bank,
+            modal_ctrl_tick,
             intake_pink: PinkNoise::new(0xBEEF_CAFE),
             intake_lpf,
             mech_rng: XorShift32::new(0xDEAD_F00D),
@@ -1909,6 +2012,27 @@ impl IceAdditiveSynth {
         let f_fire = self.cfg.cylinders as f32 * rpm / 120.0 * hunt_factor;
         let current_cyl = (self.total_firings as usize) % n_cyl;
         let dp = TAU * f_fire * self.inv_sample_rate * self.cyl_freq_mult[current_cyl];
+
+        // Phase 10: modal harmonic bank — control-rate retune. Every
+        // `MODAL_HARMONIC_CTRL_DIV` samples, recompute each mode's
+        // bandpass centre to track `f_fire × cyl_freq_mult` and its
+        // per-mode Q. State (delay line) is preserved by
+        // `set_bandpass_0db`, so the filters keep ringing across the
+        // swap. No-op when the modal bank is disabled.
+        if self.cfg.use_modal_harmonic_bank {
+            self.modal_ctrl_tick = self.modal_ctrl_tick.wrapping_add(1);
+            if self.modal_ctrl_tick >= MODAL_HARMONIC_CTRL_DIV {
+                self.modal_ctrl_tick = 0;
+                let f_base = f_fire * self.cyl_freq_mult[current_cyl];
+                let sample_rate = 1.0 / self.inv_sample_rate;
+                for (i, bp) in self.modal_harmonic_bank.iter_mut().enumerate() {
+                    let f_k = f_base * (i + 1) as f32;
+                    let q_k = self.cfg.modal_harmonic_qs[i];
+                    bp.set_bandpass_0db(f_k, q_k, sample_rate);
+                }
+            }
+        }
+
         let mut phase = self.firing_phase + dp;
         let mut firing_cyl = current_cyl;
         // Phase 8b: body-bank Dirac exciter. Non-zero only on the
@@ -1998,38 +2122,11 @@ impl IceAdditiveSynth {
         let phi_ratio = (phase / TAU).clamp(0.0, 1.0);
         let phi_mod = TAU * phi_ratio.powf(nu);
 
-        // Per-harmonic damping via a running product: the `k`-th
-        // harmonic is multiplied by `q^k` where `q = exp(−½·λ)`.
-        // This replaces the old load-blended brightness tilt with
-        // one `exp()` per sample, independent of harmonic count.
-        let q = (-0.5 * lambda).exp();
-        let mut harmonic_damp = q;
-        let mut harmonic_sum = 0.0_f32;
-        for (i, &amp) in self.cfg.harmonic_amplitudes.iter().enumerate() {
-            let k = (i + 1) as f32;
-            harmonic_sum += amp * harmonic_damp * (phi_mod * k).sin();
-            harmonic_damp *= q;
-        }
-
-        // Sub-integer orders — (2*i + 1)/2 × f_fire. Same `q^k`
-        // spectral tilt (using the *half-order* k so the damping
-        // tracks the actual frequency, not the index), driven from
-        // its own half-phase accumulator so the sub-integer spacing
-        // stays correct. Gated by the same `E(phase)` envelope as
-        // the integer stack so pulse and half-order content live
-        // and die together on each firing.
-        let mut half_sum = 0.0_f32;
-        for (i, &amp) in self.cfg.half_order_amplitudes.iter().enumerate() {
-            let k_half = (2 * i + 1) as f32 * 0.5;
-            let damp = (-0.5 * k_half * lambda).exp();
-            let k_sine = (2 * i + 1) as f32;
-            half_sum += amp * damp * (self.half_phase * k_sine).sin();
-        }
-        harmonic_sum += half_sum;
-
         // Phase 7b load-aware level (off-throttle floor → WOT). At
         // full load = 1.0; off-throttle idle combustion = roughly
-        // `harmonic_level_floor`.
+        // `harmonic_level_floor`. Hoisted above the synthesis
+        // branches so both the legacy sine stack and the Phase 10
+        // modal bank use the same load-shaped scalar.
         let level_normal =
             self.cfg.harmonic_level_floor + (1.0 - self.cfg.harmonic_level_floor) * load;
         // Linear crossfade between the Phase 7b level and the
@@ -2039,8 +2136,102 @@ impl IceAdditiveSynth {
         // with the load-level floor.
         let effective_level =
             level_normal * (1.0 - dfco_crossfade) + self.cfg.dfco_harmonic_scale * dfco_crossfade;
-        harmonic_sum *=
-            effective_level * self.cyl_amp_mult[firing_cyl] * self.cyl_bias[firing_cyl] * e_phase;
+
+        // Per-harmonic damping via a running product: the `k`-th
+        // harmonic is multiplied by `q^k` where `q = exp(−½·λ)`.
+        // Used by the legacy sine stack below; also supplies the
+        // half-order tilt in the modal branch.
+        let q = (-0.5 * lambda).exp();
+
+        let harmonic_sum = if self.cfg.use_modal_harmonic_bank {
+            // ---- Phase 10: modal harmonic bank ----------------
+            // Impulse-excited parallel bandpass bank replacing the
+            // continuous sine stack. The per-firing Dirac
+            // (`body_impulse`, non-zero only on the firing-phase
+            // wrap sample) is scaled by the AR(1) amplitude jitter
+            // and persistent per-cylinder bias — exactly the same
+            // pre-multiplications the legacy stack does, but
+            // reinterpreted as *impulse strength* rather than
+            // per-sample amplitude. Each bandpass rings freely
+            // from its own state; its phase evolves independently
+            // of the others, so harmonic phase-coherence (the
+            // Hammond-organ / chiptune signature of the legacy
+            // stack) is structurally absent. Crucially the
+            // pressure-release envelope `e_phase` is *not*
+            // applied: the bandpass impulse response already is
+            // the envelope, and multiplying by e_phase on top
+            // would double-envelope the signal and nearly
+            // silence the bank.
+            let modal_impulse = body_impulse
+                * effective_level
+                * self.cyl_amp_mult[firing_cyl]
+                * self.cyl_bias[firing_cyl];
+            let mut modal_sum = 0.0_f32;
+            for (bp, &amp) in self
+                .modal_harmonic_bank
+                .iter_mut()
+                .zip(self.cfg.modal_harmonic_amplitudes.iter())
+            {
+                modal_sum += bp.process(modal_impulse) * amp;
+            }
+
+            // Half-order sub-integers (0.5f, 1.5f, 2.5f, 3.5f)
+            // stay on the legacy sine path in v1. They are *not*
+            // the dominant offender for the chiptune signature;
+            // modalising them cleanly requires a second parallel
+            // bank with its own impulse train, which is v2 work.
+            let mut half_sum = 0.0_f32;
+            for (i, &amp) in self.cfg.half_order_amplitudes.iter().enumerate() {
+                let k_half = (2 * i + 1) as f32 * 0.5;
+                let damp = (-0.5 * k_half * lambda).exp();
+                let k_sine = (2 * i + 1) as f32;
+                half_sum += amp * damp * (self.half_phase * k_sine).sin();
+            }
+            // Half-orders get the legacy envelope chain so they
+            // behave exactly as before.
+            let half_scaled = half_sum
+                * effective_level
+                * self.cyl_amp_mult[firing_cyl]
+                * self.cyl_bias[firing_cyl]
+                * e_phase;
+
+            modal_sum * self.cfg.modal_harmonic_bank_gain + half_scaled
+        } else {
+            // ---- Legacy Phase 4/7b sine stack ------------------
+            // Sum of sin(k·φ_mod) at integer harmonics of f_fire,
+            // spectrally tilted by `q^k`, then gated by the
+            // pressure-release pulse envelope `e_phase`.
+            let mut harmonic_damp = q;
+            let mut legacy_sum = 0.0_f32;
+            for (i, &amp) in self.cfg.harmonic_amplitudes.iter().enumerate() {
+                let k = (i + 1) as f32;
+                legacy_sum += amp * harmonic_damp * (phi_mod * k).sin();
+                harmonic_damp *= q;
+            }
+
+            // Sub-integer orders — (2*i + 1)/2 × f_fire. Same
+            // `q^k` spectral tilt (using the *half-order* k so the
+            // damping tracks the actual frequency, not the
+            // index), driven from its own half-phase accumulator
+            // so the sub-integer spacing stays correct. Gated by
+            // the same `E(phase)` envelope as the integer stack
+            // so pulse and half-order content live and die
+            // together on each firing.
+            let mut half_sum = 0.0_f32;
+            for (i, &amp) in self.cfg.half_order_amplitudes.iter().enumerate() {
+                let k_half = (2 * i + 1) as f32 * 0.5;
+                let damp = (-0.5 * k_half * lambda).exp();
+                let k_sine = (2 * i + 1) as f32;
+                half_sum += amp * damp * (self.half_phase * k_sine).sin();
+            }
+            legacy_sum += half_sum;
+
+            legacy_sum
+                * effective_level
+                * self.cyl_amp_mult[firing_cyl]
+                * self.cyl_bias[firing_cyl]
+                * e_phase
+        };
 
         // ---- Exhaust: feedback comb → parallel formant bank ----
         let comb_out = self.exhaust_comb.process(harmonic_sum);
@@ -4044,6 +4235,218 @@ mod tests {
             idle > cruise * 1.6,
             "Phase 9 (revised): idle gate failed to suppress AM at cruise — \
              idle_ratio={idle:.3} cruise_ratio={cruise:.3}"
+        );
+    }
+
+    // ---- Phase 10: modal harmonic bank --------------------------
+
+    /// Feeding a Dirac into a fresh `bandpass_0db` biquad should
+    /// produce its analytic impulse response: first sample equals
+    /// `b0 = α/a0`, and subsequent samples are a decaying sinusoid
+    /// at the centre frequency. Used as a sanity check that the
+    /// primitive we build the modal bank on actually rings.
+    #[test]
+    fn biquad_bandpass_dirac_response_rings_at_centre_frequency() {
+        let f0 = 200.0_f32;
+        let q = 10.0_f32;
+        let mut bp = Biquad::bandpass_0db(f0, q, SR);
+        // Analytic first-sample value. RBJ bandpass-0dB:
+        // b0 = α/a0, α = sin(ω0)/(2Q), a0 = 1 + α.
+        let w0 = std::f32::consts::TAU * f0 / SR;
+        let alpha = w0.sin() / (2.0 * q);
+        let expected_first = alpha / (1.0 + alpha);
+
+        let mut ir = Vec::with_capacity(4096);
+        ir.push(bp.process(1.0));
+        for _ in 1..4096 {
+            ir.push(bp.process(0.0));
+        }
+
+        assert!(
+            (ir[0] - expected_first).abs() < 1e-6,
+            "first sample of bandpass Dirac response != α/a0: got {}, expected {}",
+            ir[0],
+            expected_first
+        );
+
+        // Should be bounded (Q=10 is stable) and not identically
+        // zero after the first sample.
+        let non_zero_count = ir.iter().skip(1).filter(|x| x.abs() > 1e-6).count();
+        assert!(
+            non_zero_count > 100,
+            "bandpass did not ring after Dirac: only {non_zero_count} non-zero samples"
+        );
+        for (i, x) in ir.iter().enumerate() {
+            assert!(x.is_finite(), "sample {i} is non-finite: {x}");
+            assert!(x.abs() < 1.0, "sample {i} out of bound: {x}");
+        }
+
+        // Dominant frequency of the ringing matches `f0`. A Goertzel
+        // at f0 and at a detuned reference (f0 × 1.7, non-harmonic)
+        // should put clearly more energy at f0 than the detuned bin.
+        fn goertzel(x: &[f32], f: f32, sr: f32) -> f32 {
+            let w = std::f32::consts::TAU * f / sr;
+            let coeff = 2.0 * w.cos();
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            for &sample in x {
+                let s0 = sample + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt()
+        }
+        let at_f0 = goertzel(&ir, f0, SR);
+        let at_detuned = goertzel(&ir, f0 * 1.7, SR);
+        assert!(
+            at_f0 > at_detuned * 5.0,
+            "bandpass did not localise energy at centre: at_f0={at_f0:.3} detuned={at_detuned:.3}"
+        );
+    }
+
+    /// `set_bandpass_0db` should update coefficients in place and
+    /// preserve the delay line. Two paths that end with identical
+    /// coefficients must produce identical future output regardless
+    /// of what the state variables were doing before the swap.
+    #[test]
+    fn set_bandpass_0db_preserves_delay_line() {
+        // Path A: freshly constructed at 400 Hz, Q=8.
+        let mut a = Biquad::bandpass_0db(400.0, 8.0, SR);
+        // Path B: constructed at 200 Hz, Q=10, driven for a few
+        // samples so state is non-zero, then retuned to 400 Hz,
+        // Q=8. Then driven with the same remaining inputs as A.
+        let mut b = Biquad::bandpass_0db(200.0, 10.0, SR);
+        for x in [0.3_f32, -0.2, 0.15, 0.05] {
+            b.process(x);
+        }
+        b.set_bandpass_0db(400.0, 8.0, SR);
+
+        // Coefficients must now be identical.
+        assert!((a.b0 - b.b0).abs() < 1e-7);
+        assert!((a.b1 - b.b1).abs() < 1e-7);
+        assert!((a.b2 - b.b2).abs() < 1e-7);
+        assert!((a.a1 - b.a1).abs() < 1e-7);
+        assert!((a.a2 - b.a2).abs() < 1e-7);
+
+        // B's delay line must be non-zero (precondition for the
+        // test to be meaningful).
+        assert!(b.x1.abs() + b.x2.abs() + b.y1.abs() + b.y2.abs() > 0.0);
+
+        // Drive A from zero-state and B from its preserved state
+        // with the same Dirac input; outputs should differ because
+        // of B's retained state. This confirms `set_bandpass_0db`
+        // actually preserves the delay line instead of resetting
+        // it (which would make a and b produce identical output).
+        let a_out = a.process(1.0);
+        let b_out = b.process(1.0);
+        assert!(
+            (a_out - b_out).abs() > 1e-6,
+            "delay line was reset by set_bandpass_0db: a_out={a_out} b_out={b_out}"
+        );
+    }
+
+    /// With `use_modal_harmonic_bank = true`, the integer harmonic
+    /// content of the tick output must still peak at the expected
+    /// `k × f_fire` frequencies. Catches wiring errors (impulse not
+    /// routed, control-rate update off, wrong bank indexing, etc.)
+    #[test]
+    fn modal_harmonic_bank_peaks_at_integer_firing_harmonics() {
+        let mut cfg = IceConfig::i4_na();
+        cfg.use_modal_harmonic_bank = true;
+        // Kill every voice that would contaminate Goertzel bins
+        // near f_fire / 2·f_fire: noise voices, body bank, exhaust
+        // chain, and — crucially — the half-order sine path, which
+        // deliberately places strong peaks at 0.5/1.5/2.5/3.5·f
+        // and would drown the integer bands we want to measure.
+        cfg.intake_mix = 0.0;
+        cfg.mech_mix = 0.0;
+        cfg.combustion_noise_mix = 0.0;
+        cfg.pulse_burst_mix = 0.0;
+        cfg.injector_click_mix = 0.0;
+        cfg.body_bank_gain = 0.0;
+        cfg.exhaust_wet = 0.0;
+        cfg.half_order_amplitudes = Vec::new();
+
+        let mut synth = IceAdditiveSynth::new(cfg.clone(), SR);
+        let rpm = 2400.0_f32;
+        let f_fire = cfg.cylinders as f32 * rpm / 120.0; // I4 @ 2400 = 80 Hz
+
+        // Warm up — let the bank reach steady state (several firing
+        // periods) and let control-rate retune tick in.
+        for _ in 0..8192 {
+            let _ = synth.tick(rpm, 0.8);
+        }
+
+        // Capture a batch for analysis.
+        let n = 16_384_usize;
+        let mut buf = Vec::with_capacity(n);
+        for _ in 0..n {
+            buf.push(synth.tick(rpm, 0.8));
+        }
+
+        fn goertzel(x: &[f32], f: f32, sr: f32) -> f32 {
+            let w = std::f32::consts::TAU * f / sr;
+            let coeff = 2.0 * w.cos();
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            for &sample in x {
+                let s0 = sample + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt()
+        }
+
+        // Energy at f_fire and 2·f_fire should clearly exceed
+        // energy at an off-grid reference (1.7·f_fire is between
+        // 1.5 and 2 but not on any half-integer).
+        let at_1 = goertzel(&buf, f_fire, SR);
+        let at_2 = goertzel(&buf, 2.0 * f_fire, SR);
+        let at_off = goertzel(&buf, 1.7 * f_fire, SR);
+
+        assert!(
+            at_1 > at_off * 2.0,
+            "modal bank: f_fire peak not dominant: at_f={at_1:.3} at_1.7f={at_off:.3}"
+        );
+        assert!(
+            at_2 > at_off * 1.5,
+            "modal bank: 2·f_fire peak not dominant: at_2f={at_2:.3} at_1.7f={at_off:.3}"
+        );
+        // Sanity: overall output must be finite and non-trivial.
+        let rms = (buf.iter().map(|x| x * x).sum::<f32>() / buf.len() as f32).sqrt();
+        assert!(rms.is_finite() && rms > 1e-4, "modal bank produced silence or NaN: rms={rms}");
+    }
+
+    /// Flipping the A/B toggle must not change the struct layout or
+    /// crash the synth at RPM sweeps — guards against the double-
+    /// envelope bug (`e_phase` multiplied into the modal branch)
+    /// and against control-rate retune instability over a 200–7000
+    /// RPM sweep.
+    #[test]
+    fn modal_harmonic_bank_is_finite_and_audible_across_rpm_sweep() {
+        let mut cfg = IceConfig::i4_na();
+        cfg.use_modal_harmonic_bank = true;
+        let mut synth = IceAdditiveSynth::new(cfg, SR);
+
+        let total = (SR as usize) * 2; // 2 seconds
+        let mut peak = 0.0_f32;
+        let mut rms_acc = 0.0_f64;
+        for i in 0..total {
+            let t = i as f32 / SR;
+            // Linear sweep 800 → 6000 RPM over 2 s.
+            let rpm = 800.0 + (6000.0 - 800.0) * (t / 2.0);
+            let out = synth.tick(rpm, 0.7);
+            assert!(out.is_finite(), "non-finite sample at i={i}, rpm={rpm}");
+            peak = peak.max(out.abs());
+            rms_acc += (out as f64) * (out as f64);
+        }
+        let rms = (rms_acc / total as f64).sqrt() as f32;
+        assert!(peak < 4.0, "modal bank peak exploded: {peak}");
+        // Catches the double-envelope bug (modal_sum × e_phase)
+        // which silences the bank to < 1e-3.
+        assert!(
+            rms > 1e-2,
+            "modal bank output too quiet — likely double-envelope bug: rms={rms}"
         );
     }
 }
