@@ -5,6 +5,7 @@ members = [
     "crates/scene",
     "crates/audio-engine",
     "crates/powertrain",
+    "crates/combustion",
     "crates/cabin",
     "crates/spatializer",
     "crates/road",
