@@ -181,6 +181,15 @@ fn phase9_slow_am_modulates_rms_envelope_in_fluctuation_band() {
         cfg.slow_am_depth = depth;
         cfg.idle_hunt_depth = 0.0;
         cfg.amp_jitter_ar1_coef = 0.0;
+        // Phase 10 Step C raised freq_jitter_depth and the body
+        // pink-noise excitation bed. Both add broadband envelope
+        // variance to the RMS measurement that is unrelated to
+        // the slow-AM LFO this test is trying to isolate. Zero
+        // them here so `off_ratio` falls back to its pre-Step-C
+        // "residual firing ripple only" baseline (< 0.1) and
+        // the 1.5× on/off separation holds cleanly.
+        cfg.freq_jitter_depth = 0.0;
+        cfg.body_pink_excite_mix = 0.0;
         cfg
     };
     let mut off = IceAdditiveSynth::new(make(0.0), SR);

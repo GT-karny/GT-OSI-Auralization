@@ -3,9 +3,13 @@
 use super::*;
 
 /// With `use_modal_harmonic_bank = true`, the integer harmonic
-/// content of the tick output must still peak at the expected
-/// `k × f_fire` frequencies. Catches wiring errors (impulse not
-/// routed, control-rate update off, wrong bank indexing, etc.)
+/// content of the tick output must still peak near the expected
+/// `k × f_fire` frequencies even with the Phase 10 Step B detune
+/// and wobble applied — the ±1 % offset sits well inside the
+/// ±(f / Q) bandwidth of the Q ≈ 5 modes, so a Goertzel probe at
+/// the exact integer frequency still captures most of the ring
+/// energy. Catches wiring errors (impulse not routed, control-
+/// rate update off, wrong bank indexing, etc.)
 #[test]
 fn modal_harmonic_bank_peaks_at_integer_firing_harmonics() {
     let mut cfg = IceConfig::i4_na();

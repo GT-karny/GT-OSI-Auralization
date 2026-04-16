@@ -125,6 +125,11 @@ pub struct IceAdditiveSynth {
     // across RPM changes without glitches.
     modal_harmonic_bank: Vec<Biquad>,
     modal_ctrl_tick: u32,
+    // Phase 10 Step B: slow FM wobble LFO. Phase accumulator
+    // advanced at control rate (matching the retune cadence) so
+    // the per-mode sinusoidal offset is coherent across all
+    // biquads within one update batch. Kept in radians.
+    modal_wobble_phase: f32,
 
     intake_pink: PinkNoise,
     intake_lpf: Biquad,
@@ -353,17 +358,24 @@ impl IceAdditiveSynth {
             cfg.modal_harmonic_qs.len(),
             "modal_harmonic_amplitudes and modal_harmonic_qs must be the same length",
         );
+        debug_assert_eq!(
+            cfg.modal_harmonic_amplitudes.len(),
+            cfg.modal_harmonic_detune.len(),
+            "modal_harmonic_amplitudes and modal_harmonic_detune must be the same length",
+        );
         let f_fire_nominal = cfg.cylinders as f32 * cfg.idle_rpm / 120.0;
         let modal_harmonic_bank: Vec<Biquad> = cfg
             .modal_harmonic_qs
             .iter()
+            .zip(cfg.modal_harmonic_detune.iter())
             .enumerate()
-            .map(|(i, &q)| {
+            .map(|(i, (&q, &detune))| {
                 let k = (i + 1) as f32;
-                Biquad::bandpass_0db(f_fire_nominal * k, q, sample_rate)
+                Biquad::bandpass_0db(f_fire_nominal * k * (1.0 + detune), q, sample_rate)
             })
             .collect();
         let modal_ctrl_tick: u32 = 0;
+        let modal_wobble_phase: f32 = 0.0;
 
         let intake_lpf = Biquad::lowpass(cfg.intake_cutoff_hz, cfg.intake_q, sample_rate);
         // Phase 8c: HP(500) → LP(5000) Butterworth cascade. A single
@@ -502,6 +514,7 @@ impl IceAdditiveSynth {
             body_pink: PinkNoise::new(0x8ACE_B00D),
             modal_harmonic_bank,
             modal_ctrl_tick,
+            modal_wobble_phase,
             intake_pink: PinkNoise::new(0xBEEF_CAFE),
             intake_lpf,
             mech_rng: XorShift32::new(0xDEAD_F00D),
@@ -691,7 +704,8 @@ impl IceAdditiveSynth {
         // Phase 10: modal harmonic bank — control-rate retune. Every
         // `MODAL_HARMONIC_CTRL_DIV` samples, recompute each mode's
         // bandpass centre to track `f_fire × cyl_freq_mult` and its
-        // per-mode Q. State (delay line) is preserved by
+        // per-mode Q, plus the Step B static detune and slow FM
+        // wobble. State (delay line) is preserved by
         // `set_bandpass_0db`, so the filters keep ringing across the
         // swap. No-op when the modal bank is disabled.
         if self.cfg.use_modal_harmonic_bank {
@@ -700,8 +714,36 @@ impl IceAdditiveSynth {
                 self.modal_ctrl_tick = 0;
                 let f_base = f_fire * self.cyl_freq_mult[current_cyl];
                 let sample_rate = 1.0 / self.inv_sample_rate;
+
+                // Step B: advance the wobble LFO by one control
+                // tick (`MODAL_HARMONIC_CTRL_DIV` samples worth of
+                // time). Phase wraps into `[0, TAU)` to keep
+                // sin() argument small. Zero wobble rate simply
+                // freezes the phase so behaviour collapses to
+                // "static detune only".
+                let ctrl_dt =
+                    MODAL_HARMONIC_CTRL_DIV as f32 * self.inv_sample_rate;
+                self.modal_wobble_phase +=
+                    TAU * self.cfg.modal_harmonic_wobble_rate_hz * ctrl_dt;
+                if self.modal_wobble_phase >= TAU {
+                    self.modal_wobble_phase -= TAU;
+                }
+                let wobble_depth = self.cfg.modal_harmonic_wobble_depth;
+
                 for (i, bp) in self.modal_harmonic_bank.iter_mut().enumerate() {
-                    let f_k = f_base * (i + 1) as f32;
+                    let k = (i + 1) as f32;
+                    let detune = self.cfg.modal_harmonic_detune[i];
+                    // Per-mode phase offset so the modes don't
+                    // wobble in sync — otherwise all centres would
+                    // scale together and the ear would just hear
+                    // a tiny pitch drift instead of inter-mode
+                    // beating. Using the golden-angle-ish
+                    // `i · 2.39996` in radians keeps the phase
+                    // distribution maximally incoherent for small
+                    // i without a lookup table.
+                    let phase_k = self.modal_wobble_phase + i as f32 * 2.399_963_2;
+                    let wobble = wobble_depth * phase_k.sin();
+                    let f_k = f_base * k * (1.0 + detune + wobble);
                     let q_k = self.cfg.modal_harmonic_qs[i];
                     bp.set_bandpass_0db(f_k, q_k, sample_rate);
                 }

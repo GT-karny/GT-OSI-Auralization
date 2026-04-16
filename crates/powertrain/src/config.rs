@@ -71,6 +71,33 @@ pub struct IceConfig {
     /// which, summed across 10 modes, is crest-factor-ier than the
     /// smooth sine sum.
     pub modal_harmonic_bank_gain: f32,
+    /// Phase 10 Step B/C: per-mode bandpass centre offset. Element
+    /// `i` sets the centre frequency of mode `k = i + 1` to
+    /// `k · f_fire · (1 + modal_harmonic_detune[i])`. The Step B
+    /// mental model — "break the integer grid so the ear stops
+    /// fusing harmonics into a sawtooth" — turned out to be wrong:
+    /// a quasi-periodic Dirac train has its spectral energy at
+    /// `k · f_fire` regardless of the filter centre, so detuning
+    /// only attenuates the integer peaks, it does not shift them.
+    /// Length must match `modal_harmonic_amplitudes`. Step C zeroes
+    /// the default so the field acts as a no-op; kept around as a
+    /// per-mode attenuation curve for future tuning and because the
+    /// wobble LFO shares its update path.
+    pub modal_harmonic_detune: Vec<f32>,
+    /// Phase 10 Step B: slow FM wobble amplitude (fractional). Each
+    /// mode's centre frequency is additionally multiplied by
+    /// `1 + modal_harmonic_wobble_depth · sin(2π · rate · t + φ_k)`
+    /// where `φ_k` is a per-mode phase offset so the modes don't
+    /// wobble in sync. Typical depth 0.003–0.008 — small enough to
+    /// stay below the pitch-perception threshold but large enough
+    /// to create audible beating between harmonics as they drift
+    /// relative to each other. Set to `0.0` to disable.
+    pub modal_harmonic_wobble_depth: f32,
+    /// Phase 10 Step B: FM wobble rate in Hz. Real structural modes
+    /// on a running engine shift by small fractions of a percent at
+    /// sub-Hz to low-Hz rates due to thermal drift, load coupling,
+    /// and airflow; a 0.7–2 Hz LFO is a simple perceptual stand-in.
+    pub modal_harmonic_wobble_rate_hz: f32,
 
     /// Overall harmonic-stack level multiplier at `load = 0`. Scales
     /// linearly to `1.0` at `load = 1`. Set above zero so off-throttle
@@ -430,27 +457,64 @@ impl IceConfig {
             // the integer harmonics are replaced by a parallel
             // bandpass bank excited by the firing Dirac. Amplitudes
             // mirror `harmonic_amplitudes` so the A/B isolates
-            // synthesis method from spectral balance. Q values are
-            // tuned so decay time τ ≈ Q/(π·f) spans roughly one
-            // firing period at idle for low k (long ring → overlap
-            // between firings), and drops off for high k (die cleanly
-            // between firings, avoid muddy phase interference).
+            // synthesis method from spectral balance. Step A
+            // retuning: initial Q = 22 → 5 across k = 1..10 rang
+            // like a tuned cavity / pipe organ (long pure ring at
+            // high RPM = "square-wave / Famicom" residue) and kept
+            // the Dirac peak response (`α / a0 ≈ α ∝ 1/Q`) so small
+            // that per-firing transients disappeared ("迫力" loss).
+            // Dropping into the physical structural range (Q ≈ 6 →
+            // 2.5) restores impulsive peaks via the α ∝ 1/Q scaling
+            // and kills the pure-tone ring; `modal_harmonic_bank_gain`
+            // is raised from 0.55 to 3.5 to compensate the smaller
+            // sustained ringback while staying inside the
+            // continuous-bus tanh headroom.
             use_modal_harmonic_bank: false,
             modal_harmonic_amplitudes: vec![
                 0.46, 0.30, 0.20, 0.12, 0.08, 0.05, 0.03, 0.02, 0.012, 0.008,
             ],
-            modal_harmonic_qs: vec![22.0, 15.0, 12.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.5, 5.0],
-            modal_harmonic_bank_gain: 0.55,
+            modal_harmonic_qs: vec![6.0, 5.0, 4.5, 4.0, 3.5, 3.0, 3.0, 2.5, 2.5, 2.5],
+            modal_harmonic_bank_gain: 3.5,
+            // Phase 10 Step C correction: detune was originally
+            // introduced under the (wrong) assumption that moving a
+            // bandpass centre off `k · f_fire` would shift the
+            // output peak off the integer grid. With a quasi-
+            // periodic Dirac train at the filter's input the
+            // output has energy only at the firing harmonics
+            // regardless of the filter centre — detune simply
+            // attenuates the integer peak without creating a new
+            // non-integer one. The field is kept as a chromatic
+            // tuning knob (a per-mode attenuation curve) and
+            // shares machinery with the wobble LFO, but defaults
+            // to all-zero so it has no effect until a preset opts
+            // in.
+            modal_harmonic_detune: vec![0.0; 10],
+            // Slow FM wobble at 1.3 Hz, ±0.5 %. Inaudible as pitch
+            // drift on a sustained tone but audible as a continuous
+            // spectral "breathing" — the harmonics never sit still,
+            // which is the single biggest perceptual cue that
+            // separates "real structural mode" from "clean synth".
+            modal_harmonic_wobble_depth: 0.005,
+            modal_harmonic_wobble_rate_hz: 1.3,
             // Off-throttle stays audible at ~45% of WOT level. The
             // old `brightness_floor` is gone — spectral tilt now
             // comes from `pulse_lambda_*` below, which is the
             // physically-grounded way to express it.
             harmonic_level_floor: 0.45,
             // CCV anchor: gasoline engines typically show 1–3% COV of
-            // IMEP; a ±1.2% frequency and ±6% amplitude jitter lands
+            // IMEP; a ±2.5% frequency and ±6% amplitude jitter lands
             // firmly in the audible-roughness range without blurring
-            // the firing pitch.
-            freq_jitter_depth: 0.012,
+            // the firing pitch. Phase 10 Step C raised from ±1.2 %
+            // to widen the spectral smearing around each integer
+            // harmonic: with a quasi-periodic Dirac train the output
+            // of a fixed-frequency bandpass sits at `k·f_fire`
+            // regardless of the filter centre, but jittering the
+            // firing interval turns the comb-shaped spectrum into
+            // a smeared comb whose peaks spread ±jitter·f around
+            // each integer. This is the only physical lever that
+            // breaks the "integer harmonics in a perfect line"
+            // perceptual signature of the modal bank.
+            freq_jitter_depth: 0.025,
             amp_jitter_depth: 0.06,
             // ±3% persistent cylinder-to-cylinder bias lines up with
             // typical production I4 injector flow / compression ratio
@@ -726,21 +790,31 @@ impl IceConfig {
                 // Acustica* 2023 "naturalness formants" 200/400/550/
                 // 750 Hz, with 550 / 750 Hz also confirmed by Xu et
                 // al. *ASME JEGTP* 2016 as the 500–800 Hz valvetrain
-                // 1/3-octave peak.
-                (200.0, 6.0, 0.10),
-                (400.0, 7.0, 0.10),
-                (550.0, 7.0, 0.10),
-                (750.0, 8.0, 0.12),
+                // 1/3-octave peak. Phase 10 Step C lowered Q from
+                // 6–8 to 4–5 so each bandpass's `BW ≈ f / Q`
+                // widens by ~50 %, letting the pink-noise bed pump
+                // broader non-integer energy into each mode and
+                // taking the "pure tone ring" off the high end
+                // that contributed to the square-wave perception.
+                // Mix values bumped to keep the mid-band tier
+                // audible against the boosted pink excitation.
+                (200.0, 4.0, 0.14),
+                (400.0, 4.5, 0.14),
+                (550.0, 4.5, 0.14),
+                (750.0, 5.0, 0.16),
                 // Phase 8a high-band tier — dominant structural
                 // radiators. 1050 Hz is Wang et al. 2015 oil-pan
                 // mode 2; 2300 Hz is the Chen & Randall piston-slap
                 // lower edge; 3200 Hz is Carlucci et al. *Applied
                 // Sciences* 2017 chain-cover dominant radiation
                 // peak; 4500 Hz is Fan et al. *Sensors* 2024 IMF3.
-                (1050.0, 8.0, 0.10),
-                (2300.0, 8.0, 0.06),
-                (3200.0, 10.0, 0.08),
-                (4500.0, 8.0, 0.05),
+                // Step C same Q reduction — measured structural Q
+                // on metal covers / pans lives in the 3–8 range;
+                // 8–10 was over-tuned toward a "clean metal ping".
+                (1050.0, 5.0, 0.12),
+                (2300.0, 5.0, 0.08),
+                (3200.0, 6.0, 0.10),
+                (4500.0, 5.0, 0.06),
             ],
             // Phase 7e sustained "ground" bed. Feeding a small
             // pink-noise component into the body bank in addition
@@ -749,12 +823,20 @@ impl IceConfig {
             // firing. Without this the body bank produces a
             // series of decaying impulses between which the low
             // end goes silent, which is exactly what the user
-            // described as "sound feels light". 0.06 is the
-            // lowest setting that reliably fills the inter-firing
-            // gap at idle while staying well below the level
-            // that would add audible broadband hiss on top of
-            // the filtered output.
-            body_pink_excite_mix: 0.06,
+            // described as "sound feels light".
+            //
+            // Phase 10 Step C raised from 0.06 to 0.18. The Dirac
+            // train that drives the modal harmonic bank only
+            // populates `k · f_fire` spectral positions; the
+            // continuous pink-noise bed is the sole mechanism
+            // that feeds non-integer energy into the mid/high-band
+            // body modes (200–4500 Hz). Tripling it lets those
+            // structural modes carry audible broadband content,
+            // which overlays the clean integer harmonic stack
+            // with the "ガラガラ" structural character that
+            // reads as "real engine" instead of "synthetic
+            // harmonic".
+            body_pink_excite_mix: 0.18,
             // Phase 8a: single gain-stage for the widened 11-mode
             // body bank. 0.55 × Σmix(1.63) ≈ 0.90, matching the
             // pre-Phase-8 summed mix of 0.92 so the body path is
