@@ -171,17 +171,36 @@ impl EngineSim {
 
     /// Get the normalised cylinder pressure for cylinder `i`.
     ///
-    /// Returns a value in approximately [0, ~2] where 1.0 corresponds
-    /// to the recent running peak.  Suitable as a drop-in replacement
-    /// for the Phase 7b `e_phase` envelope in the powertrain synth.
+    /// Returns a value in approximately [0, ~1] suitable as a drop-in
+    /// replacement for the Phase 7b `e_phase` envelope.
+    ///
+    /// Raw cylinder pressure has a very narrow duty cycle — the
+    /// combustion peak is ~40–80 bar but the compression base is only
+    /// ~10–20 bar, so a linear normalisation would silence 70%+ of the
+    /// cycle.  Two transforms widen the effective duty cycle to match
+    /// Phase 7b's broader envelope:
+    ///
+    ///   1. **Power-law compression** `norm^γ` with `γ = 0.35`:
+    ///      lifts the compression base from ~0.15 to ~0.50 while
+    ///      keeping the combustion peak at 1.0.  Follows Stevens'
+    ///      power law for perceived loudness.
+    ///   2. **Minimum floor** of 0.08: guarantees the harmonic stack
+    ///      never fully zeros out between firings, so the exhaust comb
+    ///      always has a trickle of input to sustain its resonance.
     #[inline]
     pub fn normalized_pressure(&self, cylinder: usize) -> f32 {
         if cylinder >= self.n_cyl {
             return 0.0;
         }
         let gauge = (self.cylinders[cylinder].pressure() - ATM).max(0.0);
-        let norm = gauge / self.running_peak.max(1.0);
-        norm as f32
+        let linear = (gauge / self.running_peak.max(1.0)).min(1.5);
+
+        // Power-law compression: γ = 0.35 lifts the compression-stroke
+        // base (~15% of peak linearly) to ~50% perceptually.
+        const GAMMA: f64 = 0.35;
+        const FLOOR: f64 = 0.08;
+        let compressed = linear.powf(GAMMA);
+        (compressed.max(FLOOR)) as f32
     }
 
     /// Normalised exhaust runner pressure.
