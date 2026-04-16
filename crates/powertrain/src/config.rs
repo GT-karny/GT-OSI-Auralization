@@ -423,6 +423,19 @@ pub struct IceConfig {
 
     /// Final output gain applied after the peak limiter.
     pub output_gain: f32,
+
+    // ---- Phase 11: thermodynamic combustion simulation ----
+
+    /// When true, the per-firing envelope `e_phase` is computed by
+    /// the thermodynamic combustion simulation (`combustion::EngineSim`)
+    /// instead of the Phase 7b closed-form pulse primitive.  Phase 7b
+    /// remains as a CPU-budget fallback when this is false.
+    pub use_combustion_sim: bool,
+
+    /// Engine geometry for the combustion simulation.  Only used when
+    /// `use_combustion_sim` is true.  When `None`, defaults are
+    /// derived from `EngineConfig::i4_2l_na()`.
+    pub combustion_config: Option<combustion::EngineConfig>,
 }
 
 impl IceConfig {
@@ -897,6 +910,9 @@ impl IceConfig {
             // audible change is entirely in the peak-to-RMS ratio
             // (crest factor) not in the RMS level.
             output_gain: 0.55,
+            // Phase 11: combustion simulation off by default (A/B toggle).
+            use_combustion_sim: false,
+            combustion_config: None,
         }
     }
 }

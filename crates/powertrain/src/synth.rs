@@ -229,6 +229,20 @@ pub struct IceAdditiveSynth {
     /// factor; only samples that would otherwise exceed the
     /// threshold are attenuated on the fly.
     limiter: PeakLimiter,
+
+    // ---- Phase 11: thermodynamic combustion simulation ----
+    /// Full thermodynamic combustion sim.  `None` when
+    /// `cfg.use_combustion_sim` is false (Phase 7b fallback mode).
+    combustion_sim: Option<combustion::EngineSim>,
+    /// Control-rate tick counter for the combustion sim.  The sim
+    /// advances every `COMBUSTION_CTRL_DIV` audio samples, matching
+    /// the modal bank's ~500 Hz update cadence.
+    combustion_ctrl_tick: u32,
+    /// Per-cylinder interpolated pressure envelope.  Updated at
+    /// control rate; linearly interpolated to audio rate.
+    /// `_prev` = value at last control tick, `_next` = current.
+    combustion_pressure_prev: [f32; MAX_CYLINDERS],
+    combustion_pressure_next: [f32; MAX_CYLINDERS],
 }
 
 // ---- Phase 7c internal constants ----
@@ -322,6 +336,10 @@ const RATE_WOBBLE_META_B_DEPTH: f32 = 0.15;
 /// changes are tracked smoothly, and amortises the RBJ coefficient
 /// recomputation cost across ~100 samples per biquad.
 const MODAL_HARMONIC_CTRL_DIV: u32 = 96;
+
+/// Phase 11 combustion simulation: same ~500 Hz control rate as the
+/// modal bank.  At 48 kHz, 96 samples = 2 ms per update.
+const COMBUSTION_CTRL_DIV: u32 = 96;
 
 impl IceAdditiveSynth {
     pub fn new(cfg: IceConfig, sample_rate: f32) -> Self {
@@ -487,6 +505,18 @@ impl IceAdditiveSynth {
 
         let limiter = PeakLimiter::new(cfg.limiter_threshold, cfg.limiter_release_s, sample_rate);
 
+        // ---- Phase 11: combustion simulation init ----
+        let combustion_sim = if cfg.use_combustion_sim {
+            let engine_cfg = cfg.combustion_config
+                .clone()
+                .unwrap_or_else(combustion::EngineConfig::i4_2l_na);
+            let mut sim = combustion::EngineSim::new(&engine_cfg);
+            sim.init_cylinder_phases();
+            Some(sim)
+        } else {
+            None
+        };
+
         Self {
             cfg,
             inv_sample_rate: 1.0 / sample_rate,
@@ -546,6 +576,10 @@ impl IceAdditiveSynth {
             idle_gate_alpha,
             detector_fresh: true,
             limiter,
+            combustion_sim,
+            combustion_ctrl_tick: 0,
+            combustion_pressure_prev: [0.0; MAX_CYLINDERS],
+            combustion_pressure_next: [0.0; MAX_CYLINDERS],
         }
     }
 
@@ -821,14 +855,52 @@ impl IceAdditiveSynth {
         let lambda = self.cfg.pulse_lambda_idle
             + (self.cfg.pulse_lambda_wot - self.cfg.pulse_lambda_idle) * load;
 
-        // Closed-form pressure-release envelope
-        //     E(φ) = (1 − exp(−α·φ)) · exp(−β·φ)
-        // scaled by the precomputed `pulse_norm` so the idle-preset
-        // peak is 2.0 — matches Phase 7a's `firing_env_peak` anchor.
-        // At φ = 0 this is exactly 0, so the first sample of every
-        // cycle is silent and the pulse rises naturally — the sign
-        // of a real pressure-gradient discontinuity.
-        let e_phase = (1.0 - (-alpha * phase).exp()) * (-beta * phase).exp() * self.pulse_norm;
+        // ---- Phase 11 / 7b: per-firing pressure envelope --------
+        // When the combustion sim is active, `e_phase` comes from the
+        // thermodynamic pressure trace interpolated at audio rate.
+        // Otherwise the Phase 7b closed-form primitive is used.
+        let e_phase = if self.combustion_sim.is_some() {
+            // Control-rate combustion sim update (~500 Hz)
+            self.combustion_ctrl_tick += 1;
+            if self.combustion_ctrl_tick >= COMBUSTION_CTRL_DIV {
+                self.combustion_ctrl_tick = 0;
+                if let Some(ref mut sim) = self.combustion_sim {
+                    // Convert elapsed audio samples to crank-angle increment.
+                    // d_theta = 2π × (rpm/60) × (CTRL_DIV / sample_rate)
+                    //         = 2π × rpm × CTRL_DIV / (60 × sample_rate)
+                    let d_theta_deg = 360.0 * rpm * COMBUSTION_CTRL_DIV as f32
+                        / (60.0 / self.inv_sample_rate);
+                    let d_theta_rad = d_theta_deg as f64 * std::f64::consts::PI / 180.0;
+
+                    // Sub-step if d_theta is large (high rpm, >10° per tick)
+                    let max_step = 10.0_f64 * std::f64::consts::PI / 180.0;
+                    let n_substeps = (d_theta_rad / max_step).ceil() as usize;
+                    let sub_d_theta = d_theta_rad / n_substeps.max(1) as f64;
+
+                    for _ in 0..n_substeps {
+                        sim.step(sub_d_theta, rpm as f64, load as f64);
+                    }
+
+                    // Update interpolation buffers for all cylinders
+                    for i in 0..self.n_cyl {
+                        self.combustion_pressure_prev[i] = self.combustion_pressure_next[i];
+                        self.combustion_pressure_next[i] = sim.normalized_pressure(i);
+                    }
+                }
+            }
+            // Linear interpolation between control ticks
+            let t = self.combustion_ctrl_tick as f32 / COMBUSTION_CTRL_DIV as f32;
+            let p = self.combustion_pressure_prev[firing_cyl]
+                + t * (self.combustion_pressure_next[firing_cyl]
+                       - self.combustion_pressure_prev[firing_cyl]);
+            // Scale to match Phase 7b's internal amplitude budget
+            // (pulse_norm targets a peak of ~2.0).
+            p * self.pulse_norm
+        } else {
+            // Phase 7b fallback: closed-form pressure-release envelope
+            //   E(φ) = (1 − exp(−α·φ)) · exp(−β·φ)
+            (1.0 - (-alpha * phase).exp()) * (-beta * phase).exp() * self.pulse_norm
+        };
 
         // Thermodynamic phase-bend: maps φ ∈ [0, 2π] onto itself
         // with a power-law curvature. `ν < 1` compresses the early
