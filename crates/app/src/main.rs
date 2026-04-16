@@ -166,6 +166,12 @@ struct Args {
     /// modal" synthesis while driven by esmini OSI frames.
     #[arg(long, default_value_t = false)]
     modal: bool,
+
+    /// Phase 11 A/B. When set, the per-firing envelope is computed by
+    /// the thermodynamic combustion simulation instead of the Phase 7b
+    /// closed-form pulse primitive. Uses `EngineConfig::i4_2l_na()`.
+    #[arg(long, default_value_t = false)]
+    combustion: bool,
 }
 
 /// Bridge between the control-thread scene loop and the RT audio
@@ -191,6 +197,7 @@ impl AudioBridge {
         wind_enabled: bool,
         wind_gain: f32,
         use_modal_harmonic_bank: bool,
+        use_combustion_sim: bool,
     ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
         // Default throttle to a low-idle load so the engine has some
@@ -207,6 +214,7 @@ impl AudioBridge {
             let sr = cfg.sample_rate as f32;
             let mut ice_cfg = IceConfig::i4_na();
             ice_cfg.use_modal_harmonic_bank = use_modal_harmonic_bank;
+            ice_cfg.use_combustion_sim = use_combustion_sim;
             let mut synth = IceAdditiveSynth::new(ice_cfg, sr);
             let mut cabin: Option<CabinFilter> = if cabin_enabled {
                 Some(CabinFilter::new(CabinConfig::compact_car(), sr))
@@ -375,6 +383,7 @@ async fn main() -> Result<()> {
             !args.no_wind,
             args.wind_gain,
             args.modal,
+            args.combustion,
         ) {
             Ok(bridge) => {
                 let r = bridge.engine.resolved();

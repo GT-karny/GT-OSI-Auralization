@@ -78,6 +78,13 @@ struct Args {
     /// stay on the sine path in either mode (v1 scope).
     #[arg(long, default_value_t = false)]
     modal: bool,
+
+    /// Phase 11 A/B. When set, the per-firing envelope `e_phase` is
+    /// computed by the thermodynamic combustion simulation instead of
+    /// the Phase 7b closed-form pulse primitive. Uses the default
+    /// `EngineConfig::i4_2l_na()` preset (2.0 L I4 NA, 13:1 CR).
+    #[arg(long, default_value_t = false)]
+    combustion: bool,
 }
 
 fn main() -> Result<()> {
@@ -99,6 +106,7 @@ fn main() -> Result<()> {
         load = args.load,
         fixed_load = args.fixed_load,
         modal = args.modal,
+        combustion = args.combustion,
         "starting ice test"
     );
 
@@ -110,10 +118,12 @@ fn main() -> Result<()> {
     let fixed_load_mode = args.fixed_load || !args.sweep;
     let lift_after_secs = args.lift_after_secs;
     let use_modal_bank = args.modal;
+    let use_combustion = args.combustion;
 
     let engine = AudioEngine::start(move |cfg| {
         let mut preset = IceConfig::i4_na();
         preset.use_modal_harmonic_bank = use_modal_bank;
+        preset.use_combustion_sim = use_combustion;
         let idle = preset.idle_rpm;
         let redline = preset.redline_rpm;
         let mut synth = IceAdditiveSynth::new(preset, cfg.sample_rate as f32);
