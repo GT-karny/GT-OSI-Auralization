@@ -881,18 +881,24 @@ impl IceAdditiveSynth {
                         sim.step(sub_d_theta, rpm as f64, load as f64);
                     }
 
-                    // Update interpolation buffers for all cylinders
-                    for i in 0..self.n_cyl {
-                        self.combustion_pressure_prev[i] = self.combustion_pressure_next[i];
-                        self.combustion_pressure_next[i] = sim.normalized_pressure(i);
-                    }
+                    // Use exhaust runner pressure (shared across all
+                    // cylinders) as the envelope — this is what
+                    // engine-sim does.  The runner accumulates
+                    // blowdown pulses from all cylinders and bleeds
+                    // to atmosphere, so it never drops to zero
+                    // between firings the way individual cylinder
+                    // pressure does.  Store in slot [0] since it is
+                    // a single global value, not per-cylinder.
+                    self.combustion_pressure_prev[0] = self.combustion_pressure_next[0];
+                    self.combustion_pressure_next[0] = sim.normalized_exhaust_pressure();
                 }
             }
-            // Linear interpolation between control ticks
+            // Linear interpolation between control ticks.  Slot [0]
+            // holds the shared exhaust-runner pressure (not per-cyl).
             let t = self.combustion_ctrl_tick as f32 / COMBUSTION_CTRL_DIV as f32;
-            let p = self.combustion_pressure_prev[firing_cyl]
-                + t * (self.combustion_pressure_next[firing_cyl]
-                       - self.combustion_pressure_prev[firing_cyl]);
+            let p = self.combustion_pressure_prev[0]
+                + t * (self.combustion_pressure_next[0]
+                       - self.combustion_pressure_prev[0]);
             // Scale to match Phase 7b's internal amplitude budget
             // (pulse_norm targets a peak of ~2.0).
             p * self.pulse_norm

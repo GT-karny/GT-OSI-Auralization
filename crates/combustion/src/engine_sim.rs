@@ -203,12 +203,32 @@ impl EngineSim {
         (compressed.max(FLOOR)) as f32
     }
 
-    /// Normalised exhaust runner pressure.
+    /// Normalised exhaust runner pressure for use as the synthesis
+    /// envelope.
+    ///
+    /// The exhaust runner accumulates blowdown pulses from all
+    /// cylinders and bleeds to atmosphere through the tailpipe.
+    /// Its pressure oscillates above atmospheric with a much wider
+    /// duty cycle than individual cylinder pressure — at steady
+    /// state the inter-firing dips stay well above zero, which is
+    /// exactly why engine-sim uses this signal instead of cylinder
+    /// pressure for audio.
+    ///
+    /// Normalisation tracks a running peak (like cylinder pressure)
+    /// with power-law compression so the waveform fills the [0, 1]
+    /// range usefully.
     #[inline]
     pub fn normalized_exhaust_pressure(&self) -> f32 {
         let gauge = (self.exhaust_runner.pressure() - ATM).max(0.0);
-        let norm = gauge / (ATM * 0.5); // normalise to half an atmosphere
-        norm.min(2.0) as f32
+        let linear = (gauge / self.running_peak.max(1.0)).min(2.0);
+
+        // Lighter compression than cylinder pressure — the exhaust
+        // runner already has a wider duty cycle so we don't need to
+        // lift as aggressively.
+        const GAMMA: f64 = 0.5;
+        const FLOOR: f64 = 0.05;
+        let compressed = linear.powf(GAMMA);
+        (compressed.max(FLOOR)) as f32
     }
 
     /// Current master crank angle  [rad].
