@@ -1307,11 +1307,17 @@ impl IceAdditiveSynth {
         // Stripping the DC keeps only the audio-frequency content.
         let pressure_ac = self.combustion_dc_hp.process(pressure_interp);
 
-        // ---- Derivative for brightness (engine-sim dF_F_mix) ----
-        let derivative = pressure_ac - self.combustion_last_out;
-        self.combustion_last_out = pressure_ac;
-        let direct_signal = pressure_ac * (1.0 - COMBUSTION_DERIVATIVE_MIX)
-            + derivative * COMBUSTION_DERIVATIVE_MIX * 4.0;
+        // ---- Gain + derivative for brightness ----
+        // The raw AC exhaust pressure peaks at ~0.18 in the units
+        // we're using (gauge_Pa / 200 kPa), but the Phase 7b
+        // harmonic stack that the noise voices were calibrated
+        // against peaks at ~1.5.  Scale up so the combustion signal
+        // dominates the noise floor instead of being buried in it.
+        let boosted = pressure_ac * 8.0;
+        let derivative = boosted - self.combustion_last_out;
+        self.combustion_last_out = boosted;
+        let direct_signal = boosted * (1.0 - COMBUSTION_DERIVATIVE_MIX)
+            + derivative * COMBUSTION_DERIVATIVE_MIX;
 
         // ---- Exhaust: feedback comb → parallel formant bank ----
         let comb_out = self.exhaust_comb.process(direct_signal);
