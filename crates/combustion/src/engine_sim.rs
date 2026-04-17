@@ -173,6 +173,15 @@ impl EngineSim {
         result
     }
 
+    /// Raw exhaust runner gauge pressure  [Pa].
+    ///
+    /// This is the physically-simulated pressure signal that should
+    /// be used as the direct audio waveform (like engine-sim does).
+    #[inline]
+    pub fn exhaust_pressure_pa(&self) -> f64 {
+        (self.exhaust_runner.pressure() - ATM).max(0.0)
+    }
+
     /// Get the normalised cylinder pressure for cylinder `i`.
     ///
     /// Returns a value in approximately [0, ~1] suitable as a drop-in

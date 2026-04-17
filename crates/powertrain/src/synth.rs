@@ -234,15 +234,17 @@ pub struct IceAdditiveSynth {
     /// Full thermodynamic combustion sim.  `None` when
     /// `cfg.use_combustion_sim` is false (Phase 7b fallback mode).
     combustion_sim: Option<combustion::EngineSim>,
-    /// Control-rate tick counter for the combustion sim.  The sim
-    /// advances every `COMBUSTION_CTRL_DIV` audio samples, matching
-    /// the modal bank's ~500 Hz update cadence.
-    combustion_ctrl_tick: u32,
-    /// Per-cylinder interpolated pressure envelope.  Updated at
-    /// control rate; linearly interpolated to audio rate.
-    /// `_prev` = value at last control tick, `_next` = current.
-    combustion_pressure_prev: [f32; MAX_CYLINDERS],
-    combustion_pressure_next: [f32; MAX_CYLINDERS],
+    /// Fractional write position for sim→audio rate conversion.
+    /// Advances by `sim_rate / audio_rate` per audio sample (~0.208
+    /// at 10 kHz / 48 kHz).  When it crosses 1.0 we run one sim step
+    /// and shift the interpolation window.
+    combustion_phase: f64,
+    /// Previous sim-rate exhaust pressure sample (for linear interp).
+    combustion_prev: f32,
+    /// Current (latest) sim-rate exhaust pressure sample.
+    combustion_next: f32,
+    /// Previous-sample derivative for brightness.
+    combustion_last_out: f32,
 }
 
 // ---- Phase 7c internal constants ----
@@ -337,9 +339,15 @@ const RATE_WOBBLE_META_B_DEPTH: f32 = 0.15;
 /// recomputation cost across ~100 samples per biquad.
 const MODAL_HARMONIC_CTRL_DIV: u32 = 96;
 
-/// Phase 11 combustion simulation: same ~500 Hz control rate as the
-/// modal bank.  At 48 kHz, 96 samples = 2 ms per update.
-const COMBUSTION_CTRL_DIV: u32 = 96;
+/// Phase 11 combustion simulation rate  [Hz].
+/// engine-sim runs at 10 kHz; we match that.  At 48 kHz audio rate,
+/// the sim advances once every ~4.8 audio samples.
+const COMBUSTION_SIM_RATE: f64 = 10_000.0;
+
+/// Derivative mix for the combustion direct-pressure signal.
+/// engine-sim uses dF_F_mix = 0.01 (1% derivative).  The derivative
+/// adds high-frequency "crack" and "edge" that raw pressure lacks.
+const COMBUSTION_DERIVATIVE_MIX: f32 = 0.15;
 
 impl IceAdditiveSynth {
     pub fn new(cfg: IceConfig, sample_rate: f32) -> Self {
@@ -577,9 +585,10 @@ impl IceAdditiveSynth {
             detector_fresh: true,
             limiter,
             combustion_sim,
-            combustion_ctrl_tick: 0,
-            combustion_pressure_prev: [0.0; MAX_CYLINDERS],
-            combustion_pressure_next: [0.0; MAX_CYLINDERS],
+            combustion_phase: 0.0,
+            combustion_prev: 0.0,
+            combustion_next: 0.0,
+            combustion_last_out: 0.0,
         }
     }
 
@@ -605,6 +614,17 @@ impl IceAdditiveSynth {
             return 0.0;
         }
         let load = load.clamp(0.0, 1.0);
+
+        // ---- Phase 11: direct-pressure combustion sim path --------
+        // When enabled, bypass the entire harmonic sine stack and use
+        // the exhaust runner pressure waveform as the audio signal,
+        // exactly like engine-sim does.  The sim runs at 10 kHz; we
+        // linearly interpolate to 48 kHz.  The resulting waveform
+        // then passes through the existing exhaust comb + body
+        // resonator + noise voice chain for cabin coloring.
+        if self.combustion_sim.is_some() {
+            return self.tick_combustion_direct(rpm, load);
+        }
 
         // ---- Phase 7c: DFCO / overrun detection ----------------
         // Track a recent-load follower (slow one-pole IIR). DFCO is
@@ -855,58 +875,11 @@ impl IceAdditiveSynth {
         let lambda = self.cfg.pulse_lambda_idle
             + (self.cfg.pulse_lambda_wot - self.cfg.pulse_lambda_idle) * load;
 
-        // ---- Phase 11 / 7b: per-firing pressure envelope --------
-        // When the combustion sim is active, `e_phase` comes from the
-        // thermodynamic pressure trace interpolated at audio rate.
-        // Otherwise the Phase 7b closed-form primitive is used.
-        let e_phase = if self.combustion_sim.is_some() {
-            // Control-rate combustion sim update (~500 Hz)
-            self.combustion_ctrl_tick += 1;
-            if self.combustion_ctrl_tick >= COMBUSTION_CTRL_DIV {
-                self.combustion_ctrl_tick = 0;
-                if let Some(ref mut sim) = self.combustion_sim {
-                    // Convert elapsed audio samples to crank-angle increment.
-                    // d_theta = 2π × (rpm/60) × (CTRL_DIV / sample_rate)
-                    //         = 2π × rpm × CTRL_DIV / (60 × sample_rate)
-                    let d_theta_deg = 360.0 * rpm * COMBUSTION_CTRL_DIV as f32
-                        / (60.0 / self.inv_sample_rate);
-                    let d_theta_rad = d_theta_deg as f64 * std::f64::consts::PI / 180.0;
-
-                    // Sub-step if d_theta is large (high rpm, >10° per tick)
-                    let max_step = 10.0_f64 * std::f64::consts::PI / 180.0;
-                    let n_substeps = (d_theta_rad / max_step).ceil() as usize;
-                    let sub_d_theta = d_theta_rad / n_substeps.max(1) as f64;
-
-                    for _ in 0..n_substeps {
-                        sim.step(sub_d_theta, rpm as f64, load as f64);
-                    }
-
-                    // Use exhaust runner pressure (shared across all
-                    // cylinders) as the envelope — this is what
-                    // engine-sim does.  The runner accumulates
-                    // blowdown pulses from all cylinders and bleeds
-                    // to atmosphere, so it never drops to zero
-                    // between firings the way individual cylinder
-                    // pressure does.  Store in slot [0] since it is
-                    // a single global value, not per-cylinder.
-                    self.combustion_pressure_prev[0] = self.combustion_pressure_next[0];
-                    self.combustion_pressure_next[0] = sim.normalized_exhaust_pressure();
-                }
-            }
-            // Linear interpolation between control ticks.  Slot [0]
-            // holds the shared exhaust-runner pressure (not per-cyl).
-            let t = self.combustion_ctrl_tick as f32 / COMBUSTION_CTRL_DIV as f32;
-            let p = self.combustion_pressure_prev[0]
-                + t * (self.combustion_pressure_next[0]
-                       - self.combustion_pressure_prev[0]);
-            // Scale to match Phase 7b's internal amplitude budget
-            // (pulse_norm targets a peak of ~2.0).
-            p * self.pulse_norm
-        } else {
-            // Phase 7b fallback: closed-form pressure-release envelope
-            //   E(φ) = (1 − exp(−α·φ)) · exp(−β·φ)
-            (1.0 - (-alpha * phase).exp()) * (-beta * phase).exp() * self.pulse_norm
-        };
+        // Phase 7b: closed-form pressure-release envelope.
+        // (Phase 11 combustion sim takes the early-return path above
+        // and never reaches here.)
+        let e_phase =
+            (1.0 - (-alpha * phase).exp()) * (-beta * phase).exp() * self.pulse_norm;
 
         // Thermodynamic phase-bend: maps φ ∈ [0, 2π] onto itself
         // with a power-law curvature. `ν < 1` compresses the early
@@ -1269,6 +1242,125 @@ impl IceAdditiveSynth {
         // The limiter is sized so idle / cruise never hits it —
         // only the biggest WOT transient stacks do.
         let mixed = continuous_sat + transient_bus;
+        self.limiter.process(mixed) * self.cfg.output_gain
+    }
+
+    // ================================================================
+    // Phase 11: direct-pressure combustion simulation path.
+    //
+    // This method replaces the entire Phase 4–10 harmonic-sine-stack
+    // pipeline with engine-sim's signal flow:
+    //
+    //   combustion sim (10 kHz) → exhaust runner pressure
+    //     → linear interpolation to 48 kHz
+    //     → derivative for brightness
+    //     → exhaust comb + formant bank
+    //     → body resonator bank
+    //     → + intake / mech / combustion-roar noise voices
+    //     → limiter → output gain
+    //
+    // The pressure waveform IS the audio — no sine stack, no e_phase.
+    // ================================================================
+    fn tick_combustion_direct(&mut self, rpm: f32, load: f32) -> f32 {
+        let sample_rate = 1.0 / self.inv_sample_rate as f64;
+
+        // ---- Step the combustion sim at 10 kHz ----
+        // Advance the fractional phase; when it crosses 1.0, run
+        // one sim step and shift the interpolation window.
+        let phase_inc = COMBUSTION_SIM_RATE / sample_rate;
+        self.combustion_phase += phase_inc;
+
+        while self.combustion_phase >= 1.0 {
+            self.combustion_phase -= 1.0;
+            if let Some(ref mut sim) = self.combustion_sim {
+                // d_theta per sim step = 360° × rpm / (60 × sim_rate)
+                let d_theta_deg = 360.0 * rpm as f64 / (60.0 * COMBUSTION_SIM_RATE);
+                let d_theta_rad = d_theta_deg * std::f64::consts::PI / 180.0;
+                sim.step(d_theta_rad, rpm as f64, load as f64);
+
+                self.combustion_prev = self.combustion_next;
+                // Scale raw pressure to a reasonable audio amplitude.
+                // engine-sim uses `1600 × gauge_pressure`; we
+                // normalise to roughly [-1, 1] by dividing by a
+                // running-peak tracker embedded in EngineSim.
+                let raw = sim.exhaust_pressure_pa();
+                let peak = sim.normalized_exhaust_pressure() as f64;
+                // Use normalized (already 0–~1 range) as the base,
+                // but keep the waveform shape from the raw signal.
+                let _ = raw; // raw is for future use
+                self.combustion_next = peak as f32;
+            }
+        }
+
+        // ---- Linear interpolation to audio rate ----
+        let t = self.combustion_phase as f32;
+        let pressure_sample = self.combustion_prev + t * (self.combustion_next - self.combustion_prev);
+
+        // ---- Derivative for brightness (engine-sim dF_F_mix) ----
+        let derivative = (pressure_sample - self.combustion_last_out) * (sample_rate as f32);
+        self.combustion_last_out = pressure_sample;
+        // Normalise the derivative so it's in a similar amplitude
+        // range to the pressure signal.  At 10 kHz sim rate the raw
+        // derivative of a ~1.0-amplitude signal is ~10000; dividing
+        // by sim_rate brings it back to O(1).
+        let norm_derivative = derivative / COMBUSTION_SIM_RATE as f32;
+        let direct_signal = pressure_sample * (1.0 - COMBUSTION_DERIVATIVE_MIX)
+            + norm_derivative * COMBUSTION_DERIVATIVE_MIX;
+
+        // ---- Exhaust: feedback comb → parallel formant bank ----
+        let comb_out = self.exhaust_comb.process(direct_signal);
+        let mut formant_sum = 0.0_f32;
+        for (bp, (_f, _q, mix)) in self
+            .exhaust_formants
+            .iter_mut()
+            .zip(&self.cfg.exhaust_formants)
+        {
+            formant_sum += bp.process(comb_out) * *mix;
+        }
+        let exhaust_out = comb_out * 0.45 + formant_sum;
+        let wet = self.cfg.exhaust_wet.clamp(0.0, 1.0);
+        let tonal_out = direct_signal * (1.0 - wet) + exhaust_out * wet;
+
+        // ---- Body resonator bank ----
+        // Use the pressure signal itself as the exciter (it IS the
+        // per-firing transient, unlike the sine-stack path where a
+        // separate Dirac was needed).
+        let body_pink_sample = self.body_pink.next();
+        let body_pink_excite = body_pink_sample * self.cfg.body_pink_excite_mix;
+        let body_excite = direct_signal * 0.3 + body_pink_excite;
+        let mut body_bank_out = 0.0_f32;
+        for (bp, (_f, _q, mix)) in self
+            .body_resonators
+            .iter_mut()
+            .zip(&self.cfg.body_resonances)
+        {
+            body_bank_out += bp.process(body_excite) * *mix;
+        }
+
+        // ---- Noise voices (same as Phase 7b path) ----
+        let span = (self.cfg.redline_rpm - self.cfg.idle_rpm).max(1.0);
+        let rpm_norm = ((rpm - self.cfg.idle_rpm) / span).clamp(0.0, 1.0);
+
+        let intake_pink = self.intake_pink.next();
+        let intake_lp = self.intake_lpf.process(intake_pink);
+        let intake_level = self.cfg.intake_mix * (0.20 + 0.80 * rpm_norm.sqrt())
+            * (0.35 + 0.65 * load);
+        let intake = intake_lp * intake_level;
+
+        let mech_white = self.mech_rng.next_white();
+        let mech_bp = self.mech_lpf.process(self.mech_hpf.process(mech_white));
+        let mech_level = self.cfg.mech_mix * (0.10 + 0.90 * rpm_norm * rpm_norm);
+        let mech = mech_bp * mech_level;
+
+        let combustion_white = self.combustion_rng.next_white();
+        let combustion_bp = self.combustion_bp.process(combustion_white);
+        let combustion_target = load * (0.30 + 0.70 * rpm_norm.sqrt());
+        let combustion_env = self.combustion_env.process(combustion_target);
+        let combustion_noise = combustion_bp * combustion_env * self.cfg.combustion_noise_mix;
+
+        // ---- Mix → limiter → output ----
+        let mixed = tonal_out + body_bank_out * self.cfg.body_bank_gain
+            + intake + mech + combustion_noise;
         self.limiter.process(mixed) * self.cfg.output_gain
     }
 }
