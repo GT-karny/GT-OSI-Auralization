@@ -22,7 +22,7 @@ use audio_engine::AudioEngine;
 use cabin::{CabinConfig, CabinFilter};
 use clap::Parser;
 use osi_client::{osi3, GroundTruthServiceClient, HostVehicleDataServiceClient};
-use powertrain::{IceAdditiveSynth, IceConfig};
+use powertrain::{IceAdditiveSynth, IceConfig, PeakLimiter};
 use road::{RoadNoiseConfig, RoadNoiseSource, WheelRole};
 use scene::SceneState;
 use spatializer::{NullSpatializer, SourcePosition, Spatializer, SyntheticBinauralHrtf};
@@ -301,6 +301,12 @@ impl AudioBridge {
             let tau_samples = (smoothing_tau_ms * 0.001 * sr).max(1.0);
             let alpha = 1.0 - (-1.0 / tau_samples).exp();
 
+            // Master bus limiter: sits after ALL sources (engine +
+            // road + wind) are summed.  Prevents clipping while
+            // preserving relative dynamics between sources.
+            let mut master_limiter_l = PeakLimiter::new(0.95, 0.050, sr);
+            let mut master_limiter_r = PeakLimiter::new(0.95, 0.050, sr);
+
             move || {
                 let rpm_target = f32::from_bits(rpm_reader.load(Ordering::Relaxed));
                 rpm_smooth += (rpm_target - rpm_smooth) * alpha;
@@ -337,7 +343,8 @@ impl AudioBridge {
                     }
                 }
 
-                (l, r)
+                // Master limiter on the final L/R sum
+                (master_limiter_l.process(l), master_limiter_r.process(r))
             }
         })
         .context("failed to start audio engine")?;

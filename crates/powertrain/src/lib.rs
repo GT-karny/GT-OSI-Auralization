@@ -216,4 +216,5 @@ mod synth;
 mod tests;
 
 pub use config::{IceConfig, PowertrainKind, MAX_CYLINDERS};
+pub use dsp::PeakLimiter;
 pub use synth::IceAdditiveSynth;
