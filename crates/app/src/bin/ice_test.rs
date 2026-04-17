@@ -81,10 +81,17 @@ struct Args {
 
     /// Phase 11 A/B. When set, the per-firing envelope `e_phase` is
     /// computed by the thermodynamic combustion simulation instead of
-    /// the Phase 7b closed-form pulse primitive. Uses the default
-    /// `EngineConfig::i4_2l_na()` preset (2.0 L I4 NA, 13:1 CR).
+    /// the Phase 7b closed-form pulse primitive.
     #[arg(long, default_value_t = false)]
     combustion: bool,
+
+    /// Engine preset for the combustion simulation.  Only used when
+    /// `--combustion` is also set.
+    ///   "i4"    — Generic 2.0L I4 NA (default)
+    ///   "b18c5" — Honda B18C5 VTEC 1.8L I4 (Integra Type R)
+    ///   "m52"   — BMW M52B28 2.8L I6 (E36 328i)
+    #[arg(long, default_value = "i4")]
+    engine: String,
 }
 
 fn main() -> Result<()> {
@@ -107,6 +114,7 @@ fn main() -> Result<()> {
         fixed_load = args.fixed_load,
         modal = args.modal,
         combustion = args.combustion,
+        engine = args.engine,
         "starting ice test"
     );
 
@@ -120,10 +128,29 @@ fn main() -> Result<()> {
     let use_modal_bank = args.modal;
     let use_combustion = args.combustion;
 
+    // Resolve the engine preset for the combustion simulation.
+    let engine_preset: Option<combustion::EngineConfig> = if use_combustion {
+        let cfg = match args.engine.as_str() {
+            "b18c5" | "vtec" | "honda" => combustion::EngineConfig::b18c5_vtec(),
+            "m52" | "m52b28" | "bmw" => combustion::EngineConfig::m52b28(),
+            _ => combustion::EngineConfig::i4_2l_na(),
+        };
+        info!(name = cfg.name, cc = cfg.displacement_cc(), "engine preset");
+        Some(cfg)
+    } else {
+        None
+    };
+
     let engine = AudioEngine::start(move |cfg| {
         let mut preset = IceConfig::i4_na();
         preset.use_modal_harmonic_bank = use_modal_bank;
         preset.use_combustion_sim = use_combustion;
+        if let Some(ref ecfg) = engine_preset {
+            preset.combustion_config = Some(ecfg.clone());
+            // Match the powertrain preset cylinder count to the engine
+            preset.cylinders = ecfg.n_cylinders;
+            preset.redline_rpm = ecfg.redline_rpm as f32;
+        }
         let idle = preset.idle_rpm;
         let redline = preset.redline_rpm;
         let mut synth = IceAdditiveSynth::new(preset, cfg.sample_rate as f32);

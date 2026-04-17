@@ -16,6 +16,7 @@ osi-client = { path = "../osi-client" }
 scene = { path = "../scene" }
 audio-engine = { path = "../audio-engine" }
 powertrain = { path = "../powertrain" }
+combustion = { path = "../combustion" }
 cabin = { path = "../cabin" }
 spatializer = { path = "../spatializer" }
 road = { path = "../road" }

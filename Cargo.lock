@@ -97,6 +97,7 @@ dependencies = [
  "audio-engine",
  "cabin",
  "clap",
+ "combustion",
  "osi-client",
  "powertrain",
  "road",

@@ -71,6 +71,10 @@ impl EngineSim {
                 cyl.ignition_advance = config.ignition_advance;
                 cyl.intake_k_flow = config.intake_k_flow;
                 cyl.exhaust_k_flow = config.exhaust_k_flow;
+                // VTEC: propagate high-RPM cam profile
+                cyl.vtec_timing = config.vtec_timing;
+                cyl.vtec_engagement_rpm = config.vtec_engagement_rpm;
+                cyl.vtec_flow_multiplier = config.vtec_flow_multiplier;
                 cyl
             })
             .collect();

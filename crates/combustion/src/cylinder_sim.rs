@@ -42,6 +42,45 @@ impl ValveTiming {
             intake_close: 600.0 * deg,    // 600° ATDC (60° past BDC intake)
         }
     }
+
+    /// Construct from cam lobe parameters (duration at 50 thou and
+    /// lobe centre angle).  This is how engine-sim `.mr` files specify
+    /// valve events.
+    ///
+    /// All angles in degrees; converted internally.
+    ///
+    /// - `intake_duration`: intake cam duration at 0.050" lift  [deg]
+    /// - `exhaust_duration`: exhaust cam duration at 0.050" lift  [deg]
+    /// - `intake_center`: intake lobe centre angle  [deg ATDC]
+    /// - `exhaust_center`: exhaust lobe centre angle  [deg ATDC]
+    pub fn from_cam_profile(
+        intake_duration: f64,
+        exhaust_duration: f64,
+        intake_center: f64,
+        exhaust_center: f64,
+    ) -> Self {
+        let deg = PI / 180.0;
+        // TDC overlap = 360° ATDC firing in our convention.
+        // Intake opens = TDC_overlap - (intake_center - intake_duration/2)
+        //              mapped to [0, 4π) cycle coordinates.
+        let tdc_overlap = 360.0; // degrees ATDC firing
+
+        // Intake: opens before TDC overlap, closes after BDC intake
+        // Simplified: derive from lobe centre ± half duration
+        let intake_open_deg = tdc_overlap - intake_center + tdc_overlap - intake_duration / 2.0;
+        let intake_close_deg = tdc_overlap - intake_center + tdc_overlap + intake_duration / 2.0;
+
+        // Exhaust: opens before BDC power, closes after TDC overlap
+        let exhaust_open_deg = tdc_overlap - exhaust_center - exhaust_duration / 2.0;
+        let exhaust_close_deg = tdc_overlap - exhaust_center + exhaust_duration / 2.0;
+
+        Self {
+            exhaust_open: exhaust_open_deg.max(100.0) * deg,
+            exhaust_close: exhaust_close_deg.max(200.0) * deg,
+            intake_open: intake_open_deg.max(300.0) * deg,
+            intake_close: intake_close_deg.max(400.0) * deg,
+        }
+    }
 }
 
 /// Single-cylinder simulation state.
@@ -55,8 +94,18 @@ pub struct CylinderSim {
     pub piston: PistonGeometry,
     /// Fuel properties.
     pub fuel: Fuel,
-    /// Valve timing.
+    /// Low-RPM valve timing (default profile).
     pub valve_timing: ValveTiming,
+    /// High-RPM valve timing (VTEC / variable cam profile).
+    /// When `Some`, the sim switches to this profile above
+    /// `vtec_engagement_rpm`.
+    pub vtec_timing: Option<ValveTiming>,
+    /// RPM threshold for VTEC engagement.  Above this RPM the
+    /// `vtec_timing` profile is used; below it, `valve_timing`.
+    /// Typical: 5800 rpm for Honda B-series VTEC.
+    pub vtec_engagement_rpm: f64,
+    /// Whether VTEC is currently engaged (cached for diagnostics).
+    vtec_engaged: bool,
     /// Ignition timing  [rad before TDC firing, i.e. before θ = 4π].
     /// For the next cycle this means ignition fires at θ = 4π − advance.
     /// Stored as a positive angle (typical 10°–40° BTDC = 0.17–0.70 rad).
@@ -65,10 +114,14 @@ pub struct CylinderSim {
     theta: f64,
     /// Whether ignition has already fired this cycle (prevents re-fire).
     ignited_this_cycle: bool,
-    /// Flow coefficient for intake valve  [m²].
+    /// Flow coefficient for intake valve (low cam)  [m²].
     pub intake_k_flow: f64,
-    /// Flow coefficient for exhaust valve  [m²].
+    /// Flow coefficient for exhaust valve (low cam)  [m²].
     pub exhaust_k_flow: f64,
+    /// Flow coefficient multiplier for VTEC (higher lift → more flow).
+    /// Applied on top of `intake_k_flow` / `exhaust_k_flow` when VTEC
+    /// is engaged.  Typical: 1.3–1.7 (lift ratio).
+    pub vtec_flow_multiplier: f64,
     /// Peak cylinder pressure this cycle  [Pa].
     peak_pressure: f64,
 }
@@ -84,11 +137,15 @@ impl CylinderSim {
             piston,
             fuel,
             valve_timing,
+            vtec_timing: None,
+            vtec_engagement_rpm: 5800.0,
+            vtec_engaged: false,
             ignition_advance: 20.0 * PI / 180.0, // 20° BTDC default
             theta: PI, // start at BDC
             ignited_this_cycle: false,
             intake_k_flow: 2e-4,  // typical intake valve area coefficient
             exhaust_k_flow: 2e-4, // typical exhaust valve area coefficient
+            vtec_flow_multiplier: 1.5,
             peak_pressure: ATM,
         }
     }
@@ -109,6 +166,12 @@ impl CylinderSim {
     #[inline]
     pub fn peak_pressure(&self) -> f64 {
         self.peak_pressure
+    }
+
+    /// Whether VTEC is currently engaged.
+    #[inline]
+    pub fn is_vtec_engaged(&self) -> bool {
+        self.vtec_engaged
     }
 
     /// Advance the cylinder by `d_theta` radians.
@@ -145,6 +208,19 @@ impl CylinderSim {
         let new_volume = self.piston.cylinder_volume(theta_crank);
         self.gas.set_volume(new_volume);
 
+        // ---- VTEC: select active valve timing and flow coefficients ----
+        self.vtec_engaged = self.vtec_timing.is_some() && rpm >= self.vtec_engagement_rpm;
+        let active_timing = if self.vtec_engaged {
+            self.vtec_timing.unwrap_or(self.valve_timing)
+        } else {
+            self.valve_timing
+        };
+        let flow_mult = if self.vtec_engaged {
+            self.vtec_flow_multiplier
+        } else {
+            1.0
+        };
+
         // ---- Valve flow ----
         let mut exhaust_flow = FlowResult {
             molar_flow_rate: 0.0,
@@ -152,13 +228,13 @@ impl CylinderSim {
         };
 
         // Intake valve
-        if theta_in_cycle >= self.valve_timing.intake_open
-            && theta_in_cycle <= self.valve_timing.intake_close
+        if theta_in_cycle >= active_timing.intake_open
+            && theta_in_cycle <= active_timing.intake_close
         {
             let intake_flow = flow::compressible_flow(
                 intake_gas,
                 &self.gas,
-                self.intake_k_flow,
+                self.intake_k_flow * flow_mult,
                 dt,
             );
             // Apply: intake flows into cylinder
@@ -169,13 +245,13 @@ impl CylinderSim {
         }
 
         // Exhaust valve
-        if theta_in_cycle >= self.valve_timing.exhaust_open
-            || theta_in_cycle <= self.valve_timing.exhaust_close % four_pi
+        if theta_in_cycle >= active_timing.exhaust_open
+            || theta_in_cycle <= active_timing.exhaust_close % four_pi
         {
             exhaust_flow = flow::compressible_flow(
                 &self.gas,
                 exhaust_gas,
-                self.exhaust_k_flow,
+                self.exhaust_k_flow * flow_mult,
                 dt,
             );
             if exhaust_flow.molar_flow_rate > 0.0 {
@@ -191,8 +267,8 @@ impl CylinderSim {
         // In a real engine, fuel injection timing varies.  Here we
         // inject a small amount of fuel each step during the intake
         // stroke to build up a combustible mixture.
-        if theta_in_cycle >= self.valve_timing.intake_open
-            && theta_in_cycle <= self.valve_timing.intake_close
+        if theta_in_cycle >= active_timing.intake_open
+            && theta_in_cycle <= active_timing.intake_close
         {
             // Target ~1.65% fuel mole fraction (stoichiometric for
             // gasoline in air: 1 fuel per 12.5 O2 + 47 N2 ≈ 60.5 total).

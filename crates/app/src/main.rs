@@ -169,9 +169,16 @@ struct Args {
 
     /// Phase 11 A/B. When set, the per-firing envelope is computed by
     /// the thermodynamic combustion simulation instead of the Phase 7b
-    /// closed-form pulse primitive. Uses `EngineConfig::i4_2l_na()`.
+    /// closed-form pulse primitive.
     #[arg(long, default_value_t = false)]
     combustion: bool,
+
+    /// Engine preset for combustion simulation (requires --combustion).
+    ///   "i4"    — Generic 2.0L I4 NA (default)
+    ///   "b18c5" — Honda B18C5 VTEC 1.8L I4
+    ///   "m52"   — BMW M52B28 2.8L I6
+    #[arg(long, default_value = "i4")]
+    engine: String,
 }
 
 /// Bridge between the control-thread scene loop and the RT audio
@@ -198,6 +205,7 @@ impl AudioBridge {
         wind_gain: f32,
         use_modal_harmonic_bank: bool,
         use_combustion_sim: bool,
+        combustion_config: Option<combustion::EngineConfig>,
     ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
         // Default throttle to a low-idle load so the engine has some
@@ -215,6 +223,11 @@ impl AudioBridge {
             let mut ice_cfg = IceConfig::i4_na();
             ice_cfg.use_modal_harmonic_bank = use_modal_harmonic_bank;
             ice_cfg.use_combustion_sim = use_combustion_sim;
+            if let Some(ref ecfg) = combustion_config {
+                ice_cfg.combustion_config = Some(ecfg.clone());
+                ice_cfg.cylinders = ecfg.n_cylinders;
+                ice_cfg.redline_rpm = ecfg.redline_rpm as f32;
+            }
             let mut synth = IceAdditiveSynth::new(ice_cfg, sr);
             let mut cabin: Option<CabinFilter> = if cabin_enabled {
                 Some(CabinFilter::new(CabinConfig::compact_car(), sr))
@@ -384,6 +397,17 @@ async fn main() -> Result<()> {
             args.wind_gain,
             args.modal,
             args.combustion,
+            if args.combustion {
+                let cfg = match args.engine.as_str() {
+                    "b18c5" | "vtec" | "honda" => combustion::EngineConfig::b18c5_vtec(),
+                    "m52" | "m52b28" | "bmw" => combustion::EngineConfig::m52b28(),
+                    _ => combustion::EngineConfig::i4_2l_na(),
+                };
+                info!(name = cfg.name, cc = cfg.displacement_cc(), "engine preset");
+                Some(cfg)
+            } else {
+                None
+            },
         ) {
             Ok(bridge) => {
                 let r = bridge.engine.resolved();
