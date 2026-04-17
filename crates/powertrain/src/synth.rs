@@ -1346,14 +1346,35 @@ impl IceAdditiveSynth {
         //   Cylinder → Runner (sim) → Pipe (comb) → Tailpipe exit
         // The comb rings after each blowdown pulse, filling the
         // space between firings with sustained low-frequency energy.
+        // ---- Exhaust pipe comb: full wet mix ----
+        // The comb fundamental (~50 Hz) rings between firings,
+        // producing the sustained bass "boom" that reads as weight.
+        // Phase 7e tuned exhaust_wet = 0.65 for Phase 7b; use full
+        // value here — the sim's runner pressure is a legitimate
+        // exciter for the pipe resonance.
         let comb_out = self.exhaust_comb.process(direct_signal);
-        let exhaust_wet = self.cfg.exhaust_wet.clamp(0.0, 1.0) * 0.5;
+        let exhaust_wet = self.cfg.exhaust_wet.clamp(0.0, 1.0);
         let with_exhaust = direct_signal * (1.0 - exhaust_wet) + comb_out * exhaust_wet;
 
+        // ---- Asymmetric waveshaper (even-harmonic warmth) ----
+        // Phase 7e found that asymmetric soft-saturation adds the
+        // "chest / body" perception that distinguishes a 2L from a
+        // motorcycle (even-harmonic distortion = psychoacoustic
+        // "warmth" per Sound on Sound enhancers primer).
+        let sat_drive = self.cfg.waveshaper_asymmetry.max(0.0);
+        let with_warmth = if sat_drive > 1e-6 {
+            asymmetric_tanh(with_exhaust * sat_drive, sat_drive) / sat_drive
+        } else {
+            with_exhaust
+        };
+
         // ---- Body resonator bank (cabin structural modes) ----
+        // Excitation level 0.7 (was 0.4): the body bank needs
+        // strong driving from the pressure signal to produce the
+        // 30–140 Hz structural boom that gives weight perception.
         let body_pink_sample = self.body_pink.next();
         let body_pink_excite = body_pink_sample * self.cfg.body_pink_excite_mix;
-        let body_excite = with_exhaust * 0.4 + body_pink_excite;
+        let body_excite = with_warmth * 0.7 + body_pink_excite;
         let mut body_bank_out = 0.0_f32;
         for (bp, (_f, _q, mix)) in self
             .body_resonators
@@ -1377,12 +1398,7 @@ impl IceAdditiveSynth {
         let mech = mech_bp * 0.05 * (0.10 + 0.90 * rpm_norm * rpm_norm);
 
         // ---- Mix → PeakLimiter → output ----
-        // Use the PeakLimiter instead of tanh() to preserve per-
-        // firing transient impact ("迫力").  tanh() at high gain
-        // compresses the peak/valley ratio from ~9:1 to ~3.4:1,
-        // killing the punch.  The limiter passes everything below
-        // threshold linearly and only attenuates the tallest peaks.
-        let mixed = with_exhaust
+        let mixed = with_warmth
             + body_bank_out * self.cfg.body_bank_gain
             + intake + mech;
         self.limiter.process(mixed)
