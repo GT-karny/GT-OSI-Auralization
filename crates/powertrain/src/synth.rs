@@ -1411,11 +1411,16 @@ impl IceAdditiveSynth {
         // Mixed in directly alongside the body bank output.
         let sub_bass = comb_out * 0.35;
 
-        // ---- Mix → PeakLimiter → output ----
+        // ---- Mix → gain → PeakLimiter → output ----
+        // Apply output_gain BEFORE the limiter so the signal sits
+        // below the threshold most of the time.  This preserves
+        // per-firing dynamics instead of the limiter constantly
+        // clamping at high RPM (which makes the engine sound like
+        // it shrinks as road/wind noise rises with speed).
         let mixed = with_warmth
             + body_bank_out * self.cfg.body_bank_gain * 1.5
             + sub_bass
             + intake + mech;
-        self.limiter.process(mixed)
+        self.limiter.process(mixed * self.cfg.output_gain)
     }
 }
