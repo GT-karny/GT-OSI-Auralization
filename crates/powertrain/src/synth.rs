@@ -245,6 +245,10 @@ pub struct IceAdditiveSynth {
     combustion_next: f32,
     /// Previous-sample derivative for brightness.
     combustion_last_out: f32,
+    /// DC-removal high-pass filter (10 Hz cutoff).  The raw exhaust
+    /// runner pressure has a large DC offset (~1–3 atm gauge); the
+    /// sound is in the AC oscillation around that DC.
+    combustion_dc_hp: Biquad,
 }
 
 // ---- Phase 7c internal constants ----
@@ -589,6 +593,7 @@ impl IceAdditiveSynth {
             combustion_prev: 0.0,
             combustion_next: 0.0,
             combustion_last_out: 0.0,
+            combustion_dc_hp: Biquad::highpass(10.0, 0.707, sample_rate),
         }
     }
 
@@ -1273,39 +1278,40 @@ impl IceAdditiveSynth {
         while self.combustion_phase >= 1.0 {
             self.combustion_phase -= 1.0;
             if let Some(ref mut sim) = self.combustion_sim {
-                // d_theta per sim step = 360° × rpm / (60 × sim_rate)
                 let d_theta_deg = 360.0 * rpm as f64 / (60.0 * COMBUSTION_SIM_RATE);
                 let d_theta_rad = d_theta_deg * std::f64::consts::PI / 180.0;
                 sim.step(d_theta_rad, rpm as f64, load as f64);
 
                 self.combustion_prev = self.combustion_next;
-                // Scale raw pressure to a reasonable audio amplitude.
-                // engine-sim uses `1600 × gauge_pressure`; we
-                // normalise to roughly [-1, 1] by dividing by a
-                // running-peak tracker embedded in EngineSim.
-                let raw = sim.exhaust_pressure_pa();
-                let peak = sim.normalized_exhaust_pressure() as f64;
-                // Use normalized (already 0–~1 range) as the base,
-                // but keep the waveform shape from the raw signal.
-                let _ = raw; // raw is for future use
-                self.combustion_next = peak as f32;
+                // Use raw gauge pressure directly (like engine-sim's
+                // `1600 × (P_runner - 1atm)`).  Scale to roughly
+                // ±1 audio range: typical gauge oscillation is
+                // ~50–300 kPa; dividing by 200 kPa maps the peak to
+                // ~1.5 and the DC baseline to ~0.5.  The DC will be
+                // stripped by the high-pass filter below.
+                let raw_pa = sim.exhaust_pressure_pa();
+                self.combustion_next = (raw_pa / 200_000.0) as f32;
             }
         }
 
         // ---- Linear interpolation to audio rate ----
         let t = self.combustion_phase as f32;
-        let pressure_sample = self.combustion_prev + t * (self.combustion_next - self.combustion_prev);
+        let pressure_interp = self.combustion_prev
+            + t * (self.combustion_next - self.combustion_prev);
+
+        // ---- DC removal (10 Hz HPF) ----
+        // Raw exhaust runner pressure has a large DC offset (the mean
+        // manifold pressure).  The sound is in the AC oscillation
+        // around that DC — each cylinder's blowdown pulse creates a
+        // positive spike, and the inter-firing decay creates the dip.
+        // Stripping the DC keeps only the audio-frequency content.
+        let pressure_ac = self.combustion_dc_hp.process(pressure_interp);
 
         // ---- Derivative for brightness (engine-sim dF_F_mix) ----
-        let derivative = (pressure_sample - self.combustion_last_out) * (sample_rate as f32);
-        self.combustion_last_out = pressure_sample;
-        // Normalise the derivative so it's in a similar amplitude
-        // range to the pressure signal.  At 10 kHz sim rate the raw
-        // derivative of a ~1.0-amplitude signal is ~10000; dividing
-        // by sim_rate brings it back to O(1).
-        let norm_derivative = derivative / COMBUSTION_SIM_RATE as f32;
-        let direct_signal = pressure_sample * (1.0 - COMBUSTION_DERIVATIVE_MIX)
-            + norm_derivative * COMBUSTION_DERIVATIVE_MIX;
+        let derivative = pressure_ac - self.combustion_last_out;
+        self.combustion_last_out = pressure_ac;
+        let direct_signal = pressure_ac * (1.0 - COMBUSTION_DERIVATIVE_MIX)
+            + derivative * COMBUSTION_DERIVATIVE_MIX * 4.0;
 
         // ---- Exhaust: feedback comb → parallel formant bank ----
         let comb_out = self.exhaust_comb.process(direct_signal);
