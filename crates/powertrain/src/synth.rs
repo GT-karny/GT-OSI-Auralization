@@ -1308,12 +1308,15 @@ impl IceAdditiveSynth {
         let pressure_ac = self.combustion_dc_hp.process(pressure_interp);
 
         // ---- Gain + derivative for brightness ----
-        // The raw AC exhaust pressure peaks at ~0.18 in the units
-        // we're using (gauge_Pa / 200 kPa), but the Phase 7b
-        // harmonic stack that the noise voices were calibrated
-        // against peaks at ~1.5.  Scale up so the combustion signal
-        // dominates the noise floor instead of being buried in it.
-        let boosted = pressure_ac * 8.0;
+        // The raw AC exhaust pressure peaks at ~0.18 in our units
+        // (gauge_Pa / 200 kPa).  Phase 7b's continuous sine stack
+        // has RMS ~0.35; the pulsed combustion pressure has RMS ~0.019
+        // before gain.  15× brings RMS to ~0.28, and tanh() then
+        // compresses the peaks (0.18×15=2.7 → tanh=0.99) while
+        // lifting the inter-pulse floor — effectively an engine-sim-
+        // style leveling compressor.  The result balances against
+        // road/wind noise which were tuned for Phase 7b's RMS level.
+        let boosted = pressure_ac * 15.0;
         let derivative = boosted - self.combustion_last_out;
         self.combustion_last_out = boosted;
         let direct_signal = boosted * (1.0 - COMBUSTION_DERIVATIVE_MIX)
