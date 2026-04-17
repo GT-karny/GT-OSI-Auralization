@@ -1397,9 +1397,24 @@ impl IceAdditiveSynth {
         let mech_bp = self.mech_lpf.process(self.mech_hpf.process(mech_white));
         let mech = mech_bp * 0.05 * (0.10 + 0.90 * rpm_norm * rpm_norm);
 
+        // ---- Structure-borne sub-bass ----
+        // Real cars transmit engine vibration through motor mounts →
+        // subframe → floor pan, producing a 20–60 Hz "body rumble"
+        // felt in the chest.  This is NOT air-borne exhaust bass
+        // (handled by the comb + body bank above) — it's the
+        // structural path that makes the whole cabin vibrate.
+        // Model as a low-passed copy of the pressure signal mixed
+        // in directly, bypassing the body bank's narrow-Q modes.
+        // The exhaust comb output is the sub-bass carrier: its
+        // fundamental (~50 Hz) and first few harmonics ring between
+        // firings and produce the "ズーン" body vibration feel.
+        // Mixed in directly alongside the body bank output.
+        let sub_bass = comb_out * 0.35;
+
         // ---- Mix → PeakLimiter → output ----
         let mixed = with_warmth
-            + body_bank_out * self.cfg.body_bank_gain
+            + body_bank_out * self.cfg.body_bank_gain * 1.5
+            + sub_bass
             + intake + mech;
         self.limiter.process(mixed)
     }
