@@ -1319,60 +1319,38 @@ impl IceAdditiveSynth {
         let direct_signal = boosted * (1.0 - COMBUSTION_DERIVATIVE_MIX)
             + derivative * COMBUSTION_DERIVATIVE_MIX;
 
-        // ---- Exhaust: feedback comb → parallel formant bank ----
-        let comb_out = self.exhaust_comb.process(direct_signal);
-        let mut formant_sum = 0.0_f32;
-        for (bp, (_f, _q, mix)) in self
-            .exhaust_formants
-            .iter_mut()
-            .zip(&self.cfg.exhaust_formants)
-        {
-            formant_sum += bp.process(comb_out) * *mix;
-        }
-        let exhaust_out = comb_out * 0.45 + formant_sum;
-        let wet = self.cfg.exhaust_wet.clamp(0.0, 1.0);
-        let tonal_out = direct_signal * (1.0 - wet) + exhaust_out * wet;
+        // ---- Direct output (no exhaust comb / body resonators) ----
+        //
+        // The combustion sim's exhaust runner pressure already
+        // contains physical acoustics (pipe resonance from gas
+        // dynamics, per-cylinder blowdown timing).  The Phase 7b
+        // exhaust comb and body resonator bank were designed to ADD
+        // missing physics to a synthetic sine stack — applying them
+        // on top of a physical sim double-processes the signal and
+        // makes it sound thin/hollow.
+        //
+        // This path matches the WAV renderer: direct signal → soft
+        // clip → output.  Noise voices are mixed in at reduced
+        // level since the combustion signal itself carries much of
+        // the broadband content that the noise voices were
+        // compensating for in Phase 7b.
+        let clipped = direct_signal.tanh();
 
-        // ---- Body resonator bank ----
-        // Use the pressure signal itself as the exciter (it IS the
-        // per-firing transient, unlike the sine-stack path where a
-        // separate Dirac was needed).
-        let body_pink_sample = self.body_pink.next();
-        let body_pink_excite = body_pink_sample * self.cfg.body_pink_excite_mix;
-        let body_excite = direct_signal * 0.3 + body_pink_excite;
-        let mut body_bank_out = 0.0_f32;
-        for (bp, (_f, _q, mix)) in self
-            .body_resonators
-            .iter_mut()
-            .zip(&self.cfg.body_resonances)
-        {
-            body_bank_out += bp.process(body_excite) * *mix;
-        }
-
-        // ---- Noise voices (same as Phase 7b path) ----
+        // Subtle noise voices (reduced from Phase 7b levels)
         let span = (self.cfg.redline_rpm - self.cfg.idle_rpm).max(1.0);
         let rpm_norm = ((rpm - self.cfg.idle_rpm) / span).clamp(0.0, 1.0);
 
         let intake_pink = self.intake_pink.next();
         let intake_lp = self.intake_lpf.process(intake_pink);
-        let intake_level = self.cfg.intake_mix * (0.20 + 0.80 * rpm_norm.sqrt())
+        let intake = intake_lp * 0.08 * (0.20 + 0.80 * rpm_norm.sqrt())
             * (0.35 + 0.65 * load);
-        let intake = intake_lp * intake_level;
 
         let mech_white = self.mech_rng.next_white();
         let mech_bp = self.mech_lpf.process(self.mech_hpf.process(mech_white));
-        let mech_level = self.cfg.mech_mix * (0.10 + 0.90 * rpm_norm * rpm_norm);
-        let mech = mech_bp * mech_level;
+        let mech = mech_bp * 0.05 * (0.10 + 0.90 * rpm_norm * rpm_norm);
 
-        let combustion_white = self.combustion_rng.next_white();
-        let combustion_bp = self.combustion_bp.process(combustion_white);
-        let combustion_target = load * (0.30 + 0.70 * rpm_norm.sqrt());
-        let combustion_env = self.combustion_env.process(combustion_target);
-        let combustion_noise = combustion_bp * combustion_env * self.cfg.combustion_noise_mix;
-
-        // ---- Mix → limiter → output ----
-        let mixed = tonal_out + body_bank_out * self.cfg.body_bank_gain
-            + intake + mech + combustion_noise;
+        // ---- Mix → output ----
+        let mixed = clipped + intake + mech;
         self.limiter.process(mixed) * self.cfg.output_gain
     }
 }
