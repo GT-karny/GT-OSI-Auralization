@@ -1337,20 +1337,23 @@ impl IceAdditiveSynth {
         // level since the combustion signal itself carries much of
         // the broadband content that the noise voices were
         // compensating for in Phase 7b.
+        // ---- Exhaust pipe resonance (feedback comb) ----
+        // The combustion sim models the exhaust RUNNER (small volume
+        // where cylinders dump gas).  The exhaust PIPE is a separate
+        // 3–5 m tube downstream whose standing-wave resonance (~50 Hz
+        // fundamental) the comb filter models.  This is NOT redundant
+        // with the sim — they are different physical elements:
+        //   Cylinder → Runner (sim) → Pipe (comb) → Tailpipe exit
+        // The comb rings after each blowdown pulse, filling the
+        // space between firings with sustained low-frequency energy.
+        let comb_out = self.exhaust_comb.process(direct_signal);
+        let exhaust_wet = self.cfg.exhaust_wet.clamp(0.0, 1.0) * 0.5;
+        let with_exhaust = direct_signal * (1.0 - exhaust_wet) + comb_out * exhaust_wet;
+
         // ---- Body resonator bank (cabin structural modes) ----
-        // The body bank represents physical cabin/chassis resonances
-        // (30–140 Hz boom, 200–4500 Hz structural radiation). These
-        // exist regardless of the engine signal source — they're
-        // properties of the car body, not the engine.
-        //
-        // Unlike the exhaust comb (which models pipe acoustics that
-        // the combustion sim's gas dynamics already covers), the body
-        // bank adds cabin colouring that no engine sim can produce.
-        // Feed it the raw pressure signal directly: its per-firing
-        // transients naturally excite the structural modes.
         let body_pink_sample = self.body_pink.next();
         let body_pink_excite = body_pink_sample * self.cfg.body_pink_excite_mix;
-        let body_excite = direct_signal * 0.4 + body_pink_excite;
+        let body_excite = with_exhaust * 0.4 + body_pink_excite;
         let mut body_bank_out = 0.0_f32;
         for (bp, (_f, _q, mix)) in self
             .body_resonators
@@ -1373,10 +1376,15 @@ impl IceAdditiveSynth {
         let mech_bp = self.mech_lpf.process(self.mech_hpf.process(mech_white));
         let mech = mech_bp * 0.05 * (0.10 + 0.90 * rpm_norm * rpm_norm);
 
-        // ---- Mix → tanh soft clip → output ----
-        let mixed = direct_signal
+        // ---- Mix → PeakLimiter → output ----
+        // Use the PeakLimiter instead of tanh() to preserve per-
+        // firing transient impact ("迫力").  tanh() at high gain
+        // compresses the peak/valley ratio from ~9:1 to ~3.4:1,
+        // killing the punch.  The limiter passes everything below
+        // threshold linearly and only attenuates the tallest peaks.
+        let mixed = with_exhaust
             + body_bank_out * self.cfg.body_bank_gain
             + intake + mech;
-        mixed.tanh()
+        self.limiter.process(mixed)
     }
 }
