@@ -42,8 +42,10 @@ pub struct EngineSim {
     /// Tracks the maximum gauge pressure seen over the last N firings
     /// so that `normalized_pressure()` can map to [0, 1] stably.
     running_peak: f64,
-    /// Decay factor for the running peak tracker (per step).
-    peak_decay: f64,
+    /// Time constant for peak decay  [seconds].
+    /// The peak decays as `peak *= exp(-dt / tau)` each step, so
+    /// it is rate-independent regardless of sim frequency.
+    peak_tau_s: f64,
     /// Simple xorshift RNG for per-cylinder stochastic efficiency.
     rng_state: u32,
 }
@@ -103,7 +105,7 @@ impl EngineSim {
             crank_angle: 0.0,
             n_cyl,
             running_peak: 10.0 * ATM, // initial guess
-            peak_decay: 0.999,
+            peak_tau_s: 2.0,         // ~2 second half-life
             rng_state: 0xDEAD_BEEF,
         }
     }
@@ -163,8 +165,11 @@ impl EngineSim {
             }
         }
 
-        // Decay the running peak slowly so it tracks the actual max
-        self.running_peak *= self.peak_decay;
+        // Decay the running peak with a rate-independent time constant.
+        // dt = d_theta / omega, where omega = 2π × rpm/60.
+        let dt = d_theta / (2.0 * std::f64::consts::PI * rpm / 60.0).max(1.0);
+        let decay = (-dt / self.peak_tau_s).exp();
+        self.running_peak *= decay;
         self.running_peak = self.running_peak.max(ATM); // floor
 
         result.exhaust_pressure = self.exhaust_runner.pressure() - ATM;
