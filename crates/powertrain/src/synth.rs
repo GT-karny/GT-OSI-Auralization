@@ -1334,8 +1334,6 @@ impl IceAdditiveSynth {
         // level since the combustion signal itself carries much of
         // the broadband content that the noise voices were
         // compensating for in Phase 7b.
-        let clipped = direct_signal.tanh();
-
         // Subtle noise voices (reduced from Phase 7b levels)
         let span = (self.cfg.redline_rpm - self.cfg.idle_rpm).max(1.0);
         let rpm_norm = ((rpm - self.cfg.idle_rpm) / span).clamp(0.0, 1.0);
@@ -1349,8 +1347,13 @@ impl IceAdditiveSynth {
         let mech_bp = self.mech_lpf.process(self.mech_hpf.process(mech_white));
         let mech = mech_bp * 0.05 * (0.10 + 0.90 * rpm_norm * rpm_norm);
 
-        // ---- Mix → output ----
-        let mixed = clipped + intake + mech;
-        self.limiter.process(mixed) * self.cfg.output_gain
+        // ---- Mix → tanh soft clip → output ----
+        // tanh() bounds the signal to [-1, 1], so the PeakLimiter
+        // (threshold 1.62) would never fire — skip it to avoid
+        // double-limiting.  Output gain is 1.0 (not 0.55) because
+        // tanh() already constrains the peak; the Phase 7b 0.55 was
+        // calibrated for a 1.5-peak sine stack that doesn't exist here.
+        let mixed = direct_signal + intake + mech;
+        mixed.tanh()
     }
 }

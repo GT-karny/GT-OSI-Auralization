@@ -229,7 +229,13 @@ impl AudioBridge {
                 ice_cfg.redline_rpm = ecfg.redline_rpm as f32;
             }
             let mut synth = IceAdditiveSynth::new(ice_cfg, sr);
-            let mut cabin: Option<CabinFilter> = if cabin_enabled {
+            // Bypass cabin filter when combustion sim is active: the
+            // Phase 7 cabin EQ (+6 dB @ 100 Hz, −2 dB @ 700 Hz, LP
+            // @ 5.5 kHz) and FDN reverb were tuned for the Phase 7b
+            // sine stack. The combustion sim's exhaust pressure already
+            // carries physical spectral content; applying the cabin EQ
+            // on top double-boosts the low end and thins the mids.
+            let mut cabin: Option<CabinFilter> = if cabin_enabled && !use_combustion_sim {
                 Some(CabinFilter::new(CabinConfig::compact_car(), sr))
             } else {
                 None
