@@ -31,6 +31,55 @@
 
 use osi_client::osi3;
 
+/// Broad vehicle category for audio preset selection.
+///
+/// Mapped from `osi3::moving_object::VehicleClassification::Type` when
+/// available; defaults to [`VehicleType::Unknown`] (treated as `Car` for
+/// audio purposes) when the classification is absent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VehicleType {
+    Car,
+    Truck,
+    Motorcycle,
+    /// Towed vehicle (semi-trailer, trailer) — road noise only, no engine.
+    Trailer,
+    #[default]
+    Unknown,
+}
+
+impl VehicleType {
+    /// Map an OSI `VehicleClassification.Type` i32 discriminant to a broad
+    /// category. Returns `None` for non-motorised objects (bicycles,
+    /// wheelchairs, stand-up scooters) that should not produce engine /
+    /// road audio.
+    fn from_osi_vehicle_type(raw: i32) -> Option<Self> {
+        // Values from osi_object.proto VehicleClassification.Type enum:
+        //   2 = SMALL_CAR, 3 = COMPACT_CAR, 4 = CAR/MEDIUM_CAR,
+        //   5 = LUXURY_CAR, 6 = DELIVERY_VAN
+        //   7 = HEAVY_TRUCK, 16 = SEMITRACTOR, 8 = SEMITRAILER,
+        //   9 = TRAILER, 12 = BUS, 13 = TRAM, 14 = TRAIN
+        //   10 = MOTORBIKE
+        //   11 = BICYCLE, 15 = WHEELCHAIR, 17 = STANDUP_SCOOTER → skip
+        match raw {
+            2..=6 => Some(VehicleType::Car),
+            7 | 12 | 13 | 14 | 16 => Some(VehicleType::Truck),
+            8 | 9 => Some(VehicleType::Trailer), // SEMITRAILER, TRAILER
+            10 => Some(VehicleType::Motorcycle),
+            11 | 15 | 17 => None, // non-motorised — no engine sound
+            _ => Some(VehicleType::Unknown),
+        }
+    }
+
+    /// Returns `true` if this `MovingObject.Type` discriminant represents
+    /// something that can produce motorised sound (i.e. a vehicle, not a
+    /// pedestrian or animal).
+    fn is_motorised_moving_object(raw: i32) -> bool {
+        // MovingObject.Type:  0 = UNKNOWN, 1 = OTHER, 2 = VEHICLE,
+        //                     3 = PEDESTRIAN, 4 = ANIMAL
+        raw == 2 // TYPE_VEHICLE
+    }
+}
+
 /// 3-component vector in the ego-local or world frame (SI units).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Vec3 {
@@ -48,11 +97,26 @@ impl Vec3 {
         (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
     }
 
+    pub fn dot(self, rhs: Self) -> f64 {
+        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+    }
+
     fn from_osi(v: &osi3::Vector3d) -> Self {
         Self {
             x: v.x.unwrap_or(0.0),
             y: v.y.unwrap_or(0.0),
             z: v.z.unwrap_or(0.0),
+        }
+    }
+}
+
+impl std::ops::Sub for Vec3 {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            x: self.x - rhs.x,
+            y: self.y - rhs.y,
+            z: self.z - rhs.z,
         }
     }
 }
@@ -125,6 +189,28 @@ pub struct OtherVehicle {
     pub id: u64,
     pub position: Vec3,
     pub velocity: Vec3,
+    pub speed: f64,
+    pub vehicle_type: VehicleType,
+}
+
+/// Other vehicle state transformed into the ego-local coordinate frame.
+/// Used by the audio engine for spatialization and Doppler.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EgoRelativeState {
+    /// Azimuth angle in radians (positive = right of ego forward axis).
+    pub azimuth_rad: f64,
+    /// Elevation angle in radians (positive = above).
+    pub elevation_rad: f64,
+    /// Euclidean distance in metres.
+    pub distance_m: f64,
+    /// Radial velocity in m/s. Positive = receding, negative = approaching.
+    pub radial_velocity_mps: f64,
+    /// Other vehicle's absolute speed in m/s.
+    pub speed_mps: f64,
+    /// Vehicle type for preset selection.
+    pub vehicle_type: VehicleType,
+    /// Vehicle id for slot tracking.
+    pub id: u64,
 }
 
 /// Current state of the simulated world as consumed by the audio engine.
@@ -174,10 +260,18 @@ impl SceneState {
         if let Some(idx) = ego_idx {
             if let Some(mo) = gt.moving_object.get(idx) {
                 if let Some(base) = mo.base.as_ref() {
-                    let velocity = base.velocity.as_ref().map(Vec3::from_osi).unwrap_or_default();
+                    let velocity = base
+                        .velocity
+                        .as_ref()
+                        .map(Vec3::from_osi)
+                        .unwrap_or_default();
                     self.host.kinematics = Kinematics {
                         t,
-                        position: base.position.as_ref().map(Vec3::from_osi).unwrap_or_default(),
+                        position: base
+                            .position
+                            .as_ref()
+                            .map(Vec3::from_osi)
+                            .unwrap_or_default(),
                         orientation: base
                             .orientation
                             .as_ref()
@@ -196,12 +290,29 @@ impl SceneState {
             }
         }
 
-        // Rebuild the list of other vehicles (anything that isn't the ego).
+        // Rebuild the list of other motorised vehicles (skip ego,
+        // pedestrians, animals, bicycles, wheelchairs, scooters).
         self.others.clear();
         for (i, mo) in gt.moving_object.iter().enumerate() {
             if Some(i) == ego_idx {
                 continue;
             }
+
+            // Skip non-vehicle MovingObjects (pedestrians, animals).
+            let mo_type = mo.r#type.unwrap_or(0);
+            if !VehicleType::is_motorised_moving_object(mo_type) {
+                continue;
+            }
+
+            // Skip non-motorised vehicle sub-types (bicycles, etc.).
+            let vehicle_type = match mo.vehicle_classification.as_ref().and_then(|vc| vc.r#type) {
+                Some(vt) => match VehicleType::from_osi_vehicle_type(vt) {
+                    Some(t) => t,
+                    None => continue, // bicycle, wheelchair, scooter
+                },
+                None => VehicleType::Unknown, // no classification → treat as car
+            };
+
             let id = mo.id.as_ref().and_then(|id| id.value).unwrap_or(u64::MAX);
             let (position, velocity) = mo
                 .base
@@ -213,10 +324,13 @@ impl SceneState {
                     )
                 })
                 .unwrap_or_default();
+            let speed = velocity.length();
             self.others.push(OtherVehicle {
                 id,
                 position,
                 velocity,
+                speed,
+                vehicle_type,
             });
         }
     }
@@ -242,6 +356,74 @@ impl SceneState {
             brake,
             valid: true,
         };
+    }
+
+    /// Transform another vehicle into the ego-local frame for audio
+    /// spatialization. Returns `None` if ego kinematics are not yet valid.
+    pub fn compute_ego_relative(&self, other: &OtherVehicle) -> Option<EgoRelativeState> {
+        if !self.host.kinematics.valid {
+            return None;
+        }
+        let ego_pos = self.host.kinematics.position;
+        let ego_vel = self.host.kinematics.velocity;
+        let yaw = self.host.kinematics.orientation.yaw;
+
+        // World-frame delta
+        let dp = other.position - ego_pos;
+
+        // Rotate into ego-local frame (ego forward = +x after rotation)
+        let cos_y = yaw.cos();
+        let sin_y = yaw.sin();
+        let local_x = dp.x * cos_y + dp.y * sin_y;
+        let local_y = -dp.x * sin_y + dp.y * cos_y;
+        let local_z = dp.z;
+
+        let horiz_dist = (local_x * local_x + local_y * local_y).sqrt();
+        let distance = (horiz_dist * horiz_dist + local_z * local_z).sqrt();
+
+        // Azimuth: negate local_y because OSI y-axis points left,
+        // but the spatializer convention is positive = right.
+        let azimuth_rad = (-local_y).atan2(local_x);
+        let elevation_rad = if distance > 1e-6 {
+            (local_z / distance).asin()
+        } else {
+            0.0
+        };
+
+        // Radial velocity: project relative velocity onto unit direction
+        let dv = other.velocity - ego_vel;
+        let radial_velocity_mps = if distance > 1e-6 {
+            dv.dot(dp) / distance
+        } else {
+            0.0
+        };
+
+        Some(EgoRelativeState {
+            azimuth_rad,
+            elevation_rad,
+            distance_m: distance,
+            radial_velocity_mps,
+            speed_mps: other.speed,
+            vehicle_type: other.vehicle_type,
+            id: other.id,
+        })
+    }
+
+    /// Compute ego-relative states for all other vehicles, sorted by
+    /// distance (closest first), limited to `max_count`.
+    pub fn nearest_others(&self, max_count: usize) -> Vec<EgoRelativeState> {
+        let mut relatives: Vec<EgoRelativeState> = self
+            .others
+            .iter()
+            .filter_map(|o| self.compute_ego_relative(o))
+            .collect();
+        relatives.sort_by(|a, b| {
+            a.distance_m
+                .partial_cmp(&b.distance_m)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        relatives.truncate(max_count);
+        relatives
     }
 
     /// Seconds elapsed between the two most recent snapshots (ground truth
@@ -311,9 +493,11 @@ mod tests {
         })
     }
 
+    /// Create a test MovingObject with type = TYPE_VEHICLE (2).
     fn mo(id_value: Option<u64>, pos: (f64, f64, f64), vel: (f64, f64, f64)) -> MovingObject {
         MovingObject {
             id: Some(Identifier { value: id_value }),
+            r#type: Some(2), // TYPE_VEHICLE
             base: Some(BaseMoving {
                 position: Some(Vector3d {
                     x: Some(pos.0),
@@ -464,5 +648,133 @@ mod tests {
 
         let skew = scene.stream_skew_seconds().unwrap();
         assert!((skew - (-0.02)).abs() < 1e-6, "expected GT earlier by 20ms");
+    }
+
+    #[test]
+    fn other_vehicle_speed_computed() {
+        let gt = GroundTruth {
+            timestamp: ts(1.0),
+            host_vehicle_id: Some(Identifier { value: Some(1) }),
+            moving_object: vec![
+                mo(Some(1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                mo(Some(2), (50.0, 0.0, 0.0), (3.0, 4.0, 0.0)),
+            ],
+            ..Default::default()
+        };
+        let mut scene = SceneState::new();
+        scene.update_from_ground_truth(&gt);
+        assert_eq!(scene.others().len(), 1);
+        assert!((scene.others()[0].speed - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ego_relative_straight_ahead() {
+        // Ego at origin facing +x, other vehicle 100m ahead, same velocity
+        let gt = GroundTruth {
+            timestamp: ts(1.0),
+            host_vehicle_id: Some(Identifier { value: Some(1) }),
+            moving_object: vec![
+                mo(Some(1), (0.0, 0.0, 0.0), (20.0, 0.0, 0.0)),
+                mo(Some(2), (100.0, 0.0, 0.0), (20.0, 0.0, 0.0)),
+            ],
+            ..Default::default()
+        };
+        let mut scene = SceneState::new();
+        scene.update_from_ground_truth(&gt);
+
+        let rel = scene.compute_ego_relative(&scene.others()[0]).unwrap();
+        assert!((rel.distance_m - 100.0).abs() < 1e-6);
+        assert!(rel.azimuth_rad.abs() < 1e-6, "should be straight ahead");
+        assert!(
+            rel.radial_velocity_mps.abs() < 1e-6,
+            "same velocity → zero radial"
+        );
+    }
+
+    #[test]
+    fn ego_relative_approaching_from_right() {
+        // Ego at origin facing +x (yaw=0), other at (0, -50, 0) = right side
+        // Other approaching: velocity toward ego
+        let gt = GroundTruth {
+            timestamp: ts(1.0),
+            host_vehicle_id: Some(Identifier { value: Some(1) }),
+            moving_object: vec![
+                mo(Some(1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                mo(Some(2), (0.0, -50.0, 0.0), (0.0, 30.0, 0.0)),
+            ],
+            ..Default::default()
+        };
+        let mut scene = SceneState::new();
+        scene.update_from_ground_truth(&gt);
+
+        let rel = scene.compute_ego_relative(&scene.others()[0]).unwrap();
+        assert!((rel.distance_m - 50.0).abs() < 1e-6);
+        // Right side → positive azimuth (spatializer convention)
+        assert!(
+            rel.azimuth_rad > 0.1,
+            "should be to the right: {}",
+            rel.azimuth_rad
+        );
+        // Approaching → negative radial velocity
+        assert!(
+            rel.radial_velocity_mps < -1.0,
+            "should be approaching: {}",
+            rel.radial_velocity_mps
+        );
+    }
+
+    #[test]
+    fn nearest_others_sorted_and_limited() {
+        let gt = GroundTruth {
+            timestamp: ts(1.0),
+            host_vehicle_id: Some(Identifier { value: Some(1) }),
+            moving_object: vec![
+                mo(Some(1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                mo(Some(2), (200.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                mo(Some(3), (50.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                mo(Some(4), (100.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+            ],
+            ..Default::default()
+        };
+        let mut scene = SceneState::new();
+        scene.update_from_ground_truth(&gt);
+
+        let nearest = scene.nearest_others(2);
+        assert_eq!(nearest.len(), 2);
+        assert_eq!(nearest[0].id, 3, "closest first");
+        assert_eq!(nearest[1].id, 4);
+    }
+
+    #[test]
+    fn pedestrians_and_bicycles_are_excluded() {
+        let mut pedestrian = mo(Some(10), (10.0, 0.0, 0.0), (1.0, 0.0, 0.0));
+        pedestrian.r#type = Some(3); // TYPE_PEDESTRIAN
+
+        let mut bicycle = mo(Some(11), (15.0, 0.0, 0.0), (5.0, 0.0, 0.0));
+        bicycle.r#type = Some(2); // TYPE_VEHICLE
+        bicycle.vehicle_classification =
+            Some(osi_client::osi3::moving_object::VehicleClassification {
+                r#type: Some(11), // TYPE_BICYCLE
+                ..Default::default()
+            });
+
+        let car = mo(Some(12), (20.0, 0.0, 0.0), (10.0, 0.0, 0.0));
+
+        let gt = GroundTruth {
+            timestamp: ts(1.0),
+            host_vehicle_id: Some(Identifier { value: Some(1) }),
+            moving_object: vec![
+                mo(Some(1), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+                pedestrian,
+                bicycle,
+                car,
+            ],
+            ..Default::default()
+        };
+        let mut scene = SceneState::new();
+        scene.update_from_ground_truth(&gt);
+
+        assert_eq!(scene.others().len(), 1, "only the car should remain");
+        assert_eq!(scene.others()[0].id, 12);
     }
 }

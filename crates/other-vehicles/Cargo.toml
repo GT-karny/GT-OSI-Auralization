@@ -1,0 +1,13 @@
+[package]
+name = "other-vehicles"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+scene = { path = "../scene" }
+spatializer = { path = "../spatializer" }
+wind = { path = "../wind" }
+tracing = { workspace = true }
