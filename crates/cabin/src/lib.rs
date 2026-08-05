@@ -234,11 +234,7 @@ impl FdnReverb {
 #[derive(Debug, Clone, Copy)]
 pub enum EqStage {
     /// Parametric peaking filter.
-    Peak {
-        freq_hz: f32,
-        q: f32,
-        gain_db: f32,
-    },
+    Peak { freq_hz: f32, q: f32, gain_db: f32 },
     /// Simple lowpass (treble rolloff).
     LowPass { freq_hz: f32, q: f32 },
 }

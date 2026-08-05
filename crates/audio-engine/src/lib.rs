@@ -265,6 +265,8 @@ impl AudioEngine {
     /// callback has fired. Lets the caller learn the effective buffer size
     /// even when the device reported `Unknown`.
     pub fn observed_frames_per_callback(&self) -> u32 {
-        self.stats.observed_frames_per_callback.load(Ordering::Relaxed)
+        self.stats
+            .observed_frames_per_callback
+            .load(Ordering::Relaxed)
     }
 }
