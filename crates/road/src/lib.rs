@@ -56,12 +56,170 @@
 //! No attempt is made to model surface type, slip, or cornering here.
 //! Phase 9 only aims at "obvious rolling-rumble that reacts to speed".
 //!
+//! # Noise-source topology (W5): low-fluctuation noise for the brown voice
+//!
+//! See `docs/investigations/noise-graininess-roughness-sharpness.md` §2
+//! for the full argument (transcribed in full in `wind/src/lib.rs`'s own
+//! "Noise-source topology (W5)" section): any `white noise → bandpass`
+//! voice necessarily carries envelope fluctuation across its whole
+//! occupied bandwidth, which for the brown backbone here (a one-pole
+//! leaky integrator with corner frequency ≈115 Hz at the default
+//! `brown_leak = 0.985`) sits squarely inside the 15–300 Hz roughness
+//! band. Measured with the psychoacoustic proxies in `psychoacoustics`
+//! (see `docs/investigations/noise-graininess-work-items.md` W1), this
+//! brown voice was the single largest contributor to the full engine +
+//! road + wind mix's roughness.
+//!
+//! [`RoadNoiseMode::Lfn`] (the default) replaces the live leaky
+//! integrator with a table generated once at startup by the [`lfn`]
+//! crate: the *exact* one-pole transfer function
+//! (`lfn::one_pole_leaky_integrator_magnitude`) is used as the target
+//! magnitude spectrum, so the swap changes only the temporal
+//! (envelope) statistics, not the shape of the spectrum the cavity
+//! bandpass / horn EQ / cabin TL filter downstream were tuned against.
+//! [`RoadNoiseMode::White`] reproduces the pre-W5 live leaky-integrator
+//! generator for A/B comparison.
+//!
+//! **Scope note**: only the brown voice is replaced. The tire-cavity
+//! bandpass (`cavity_bpf`) and the tread-impact amplitude/timing jitter
+//! keep drawing from the live `XorShift32::next_white` stream —
+//! replacing those is out of scope for this work item (see the
+//! investigation doc's W5 task notes on why the powertrain crate's
+//! noise source was also left for a later pass).
+//!
+//! # Tread-impact voice density (W6(a))
+//!
+//! [`noise-graininess-roughness-sharpness.md`
+//! §4.3](../../docs/investigations/noise-graininess-roughness-sharpness.md)
+//! points out that the single-stream tread-impact train above fires at
+//! `speed / tread_pitch_m` — 278 pulses/s at 30 km/h, 555 at 60 km/h,
+//! 926 at 100 km/h — which never reaches the **1500–2000 pulses/s**
+//! that Fagerström et al. (2024, arXiv:2403.20090) give as the density
+//! at which a velvet-noise-like pulse train "becomes smooth broadband
+//! noise". Below that density the same paper notes the pulse
+//! positions read as *pseudo-random amplitude modulation* — i.e. the
+//! sparse train is itself a roughness source, not just a coloration
+//! choice.
+//!
+//! [`RoadNoiseConfig::tread_voice_count`] (default `3`) addresses this
+//! by superposing that many independent copies of the trigger schedule
+//! ([`TreadVoice`]: own RNG, own countdown, own pitch-sequence cursor),
+//! each still firing at the *same* mean rate `speed / tread_pitch_m`,
+//! but at mutually decorrelated phases (distinct RNG seeds via
+//! [`TREAD_VOICE_SEED_XOR`], and pitch-sequence cursors started 3
+//! entries apart). The union of the `N` streams has `N`× the mean
+//! pulse rate while every individual stream still tracks the
+//! speed-proportional "rolling pitch" that gives the tread voice its
+//! rolling-rubber character — this is *more* pulses at the *same*
+//! rate, not a faster rate. All voices ping the same shared
+//! [`RoadNoiseSource::tread_resonator`], because physically they are
+//! impacts on the same tire's same first radial mode, not `N` separate
+//! tires.
+//!
+//! Superposing `N` independent, non-overlapping-on-average impulse
+//! trains at unchanged per-impact amplitude multiplies the average
+//! power (not just the peak) by `N` — this is the standard shot-noise
+//! result for a sum of independent point processes. To keep
+//! [`RoadNoiseConfig::tread_impact_mix`]'s contribution to the overall
+//! level unchanged when `tread_voice_count` changes (so the A/B
+//! comparison in the work-item report isn't confounded by a level
+//! difference), each voice's excitation is scaled by
+//! `1 / sqrt(tread_voice_count)` before it pings the resonator.
+//!
+//! `tread_voice_count = 1` reproduces the exact pre-W6 trigger logic
+//! (single voice, gain `1.0`) for A/B, though note the RNG stream it
+//! draws from is now a dedicated per-voice generator rather than the
+//! source's shared `rng` — see [`TreadVoice`]'s docs for why that is a
+//! deliberate decorrelation fix, not an oversight.
+//!
+//! # Low-end reinforcement (W6(c))
+//!
+//! [`noise-graininess-roughness-sharpness.md`
+//! §5.5](../../docs/investigations/noise-graininess-roughness-sharpness.md)
+//! argues that a real closed-cabin's low end is loud enough to trigger
+//! *upward spread of masking* (masking skirts fall roughly 100 dB/oct
+//! below the masker but far more gently above it), which physically
+//! hides mid/high-frequency roughness that a desktop-speaker or
+//! headphone playback at moderate level exposes because the low end
+//! never reaches the ear at a comparable level. [`Biquad::low_shelf`]
+//! plus [`RoadNoiseConfig::brown_sub_bass_gain_db`] /
+//! [`RoadNoiseConfig::brown_sub_bass_shelf_hz`] add a modest low-shelf
+//! boost to the **brown voice only** (not the tire-cavity or tread
+//! voices) below the shelf corner — deliberately a *different*
+//! frequency region and a *different* signal (broadband, not tonal)
+//! from the engine's structure-borne sub-bass added in commit
+//! `31cd004` (`crates/powertrain/src/synth.rs`'s `sub_bass = comb_out *
+//! 0.35`, a ~50 Hz exhaust-comb *tonal* carrier representing the
+//! motor-mount → subframe → floor-pan path). The two do not double up
+//! the same mechanism: `31cd004`'s sub-bass is the engine's structural
+//! path, this is the road/tyre input's structural path, and they sum
+//! in the final master mix like any two independent real transmission
+//! paths would. Default gain is deliberately modest (see the constant
+//! docs) — the intent is "a bit more weight", not a bass-heavy remix.
+//! `brown_sub_bass_gain_db = 0.0` is the identity shelf (bit-for-bit
+//! pre-W6(c) behaviour, since a 0 dB RBJ shelf reduces to a no-op
+//! biquad).
+//!
+//! **Proxy caveat** (do not skip when reading the W6 report): neither
+//! the roughness (R) nor sharpness (S) proxy in `psychoacoustics`
+//! models upward masking — R is a Hilbert-envelope/15–300 Hz-bandpass
+//! RMS and S is a plain spectral centroid, and neither one knows that
+//! a real ear would stop hearing the mid/high content once the low
+//! end gets loud enough. Measured behaviour (see the W6 work-item
+//! report for the actual numbers) turned out *less* predictable than
+//! "S drops, N rises, that's it" — two effects worth flagging
+//! explicitly so they are not misread as "the low-end reinforcement
+//! made things worse":
+//!
+//! - **R can rise, not fall.** The brown backbone's own occupied
+//!   bandwidth already sits mostly *inside* the 15–300 Hz roughness
+//!   band (module docs above, `brown_leak = 0.985` → ≈115 Hz corner).
+//!   `brown_sub_bass_shelf_hz = 80.0` boosts a sub-band that overlaps
+//!   the low edge of that same roughness band, so some of what the R
+//!   proxy reports as "more roughness" is mechanically just "more raw
+//!   signal energy where the proxy is already looking", not a new
+//!   audible graininess.
+//! - **N (the A-weighted-RMS loudness stand-in) can *fall*, not
+//!   rise.** This is not a proxy-definition artifact so much as a
+//!   downstream one: the master bus limiter
+//!   (`app::main`/`psychoacoustics_test`'s `StereoPeakLimiter`) sits
+//!   *after* this shelf. Raising the brown voice's peak level makes
+//!   the limiter work harder, which turns down *everything* — cavity,
+//!   tread, engine, wind alike — including the mid/high content that
+//!   A-weighting is most sensitive to. A rise in raw bass can
+//!   therefore show up as a *fall* in the measured loudness proxy once
+//!   it passes through the limiter, which is the opposite of what
+//!   "add more bass" naively suggests.
+//!
+//! Neither of these is a bug in the shelf itself (the shelf's own
+//! frequency response is verified directly by unit test, independent
+//! of the limiter or the roughness proxy's quirks) — they are reasons
+//! the S/R/N/PA proxies are the wrong instruments for a final verdict
+//! on this change. Use them only to confirm the shelf did what it was
+//! asked to do (raise low-frequency content, verified directly), and
+//! treat the perceptual question ("does this actually sound less
+//! grainy at moderate playback level") as unresolved by this proxy
+//! suite — the `--wav-dir` export in `psychoacoustics_test` plus
+//! actual listening (or MOSQITO, per
+//! `docs/investigations/noise-graininess-target-values.md` §3/§7) is
+//! the only way to close that loop.
+//!
 //! # Real-time contract
 //!
-//! Allocation happens only in [`RoadNoiseSource::new`]. [`tick`] is a
-//! pure hot path suitable for the audio callback thread.
+//! Allocation happens only in [`RoadNoiseSource::new`] (and, on first
+//! use per distinct `(sample_rate, brown_leak, brown_input_gain,
+//! brown_output_gain)` combination, in the lazily-generated/cached LFN
+//! table — see [`brown_lfn_table`]). [`tick`] is a pure hot path
+//! suitable for the audio callback thread: the `RoadNoiseMode::Lfn`
+//! path is a plain array index plus a wrapping increment, no costlier
+//! than the leaky-integrator multiply-add it replaces. The W6(a)
+//! multi-voice tread train uses a fixed-size `[TreadVoice;
+//! MAX_TREAD_VOICES]` array allocated once in `new` (never a `Vec`),
+//! and the W6(c) sub-bass shelf is one extra biquad multiply-add per
+//! sample — both keep `tick` alloc-free and lock-free.
 
 use std::f32::consts::TAU;
+use std::sync::{Arc, Mutex, OnceLock};
 
 // =====================================================================
 // DSP primitives
@@ -124,6 +282,33 @@ impl Biquad {
         Self::normalize(b0, b1, b2, a0, a1, a2)
     }
 
+    /// RBJ Audio EQ Cookbook low shelf (fixed shelf slope `S = 1.0`,
+    /// the "moderately gentle" setting the cookbook uses as its
+    /// default — this stage exists for a broad, unresonant weight
+    /// boost, not a tunable-slope tone-shaping tool, so `S` is not
+    /// exposed as a parameter). Used by W6(c) to add a modest
+    /// low-frequency boost to the brown voice only; see the
+    /// module-level "Low-end reinforcement (W6(c))" docs. `gain_db =
+    /// 0.0` collapses `A = 1.0`, which makes this the identity filter
+    /// (b0/a0 = 1, everything else = 0) — that is how
+    /// `brown_sub_bass_gain_db = 0.0` reproduces pre-W6(c) behaviour
+    /// exactly.
+    fn low_shelf(freq_hz: f32, gain_db: f32, sample_rate: f32) -> Self {
+        let (cos_w0, sin_w0) = Self::prewarp(freq_hz, sample_rate);
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        // S = 1.0 => (A + 1/A)*(1/S - 1) == 0, so alpha simplifies to
+        // sin(w0)/2 * sqrt(2).
+        let alpha = (sin_w0 / 2.0) * std::f32::consts::SQRT_2;
+        let sqrt_a_alpha2 = 2.0 * a.sqrt() * alpha;
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + sqrt_a_alpha2);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - sqrt_a_alpha2);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + sqrt_a_alpha2;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - sqrt_a_alpha2;
+        Self::normalize(b0, b1, b2, a0, a1, a2)
+    }
+
     fn prewarp(freq_hz: f32, sample_rate: f32) -> (f32, f32) {
         let f = freq_hz.clamp(10.0, sample_rate * 0.45);
         let w0 = TAU * f / sample_rate;
@@ -182,6 +367,144 @@ impl XorShift32 {
 }
 
 // =====================================================================
+// W5: brown-voice low-fluctuation-noise table
+// =====================================================================
+
+/// Which generator feeds the brown (leaky-integrator) voice: the
+/// original live leaky integrator, or a low-fluctuation-noise (LFN)
+/// table (W5). See the module-level "Noise-source topology (W5)"
+/// section above. Does **not** affect the tire-cavity bandpass or tread
+/// jitter, which always draw from the live `XorShift32` stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoadNoiseMode {
+    /// Pre-W5 behaviour: the live leaky-integrator recursion
+    /// (`brown_state = brown_state*brown_leak + white*brown_input_gain`).
+    /// Kept for A/B only.
+    White,
+    /// W5 fix: a pre-generated low-fluctuation-noise table whose
+    /// magnitude spectrum exactly matches the leaky integrator's
+    /// transfer function, but with minimized envelope fluctuation.
+    /// Default.
+    #[default]
+    Lfn,
+}
+
+/// Duration (seconds) of the shared brown-LFN table generated by
+/// [`brown_lfn_table`]. See `wind`'s identical constant /
+/// `lfn::MIN_RECOMMENDED_TABLE_DURATION_S` for the ">= 2 s" rationale.
+const BROWN_LFN_TABLE_DURATION_S: f32 = 4.0;
+
+/// Fixed seed for the brown-LFN table's Gaussian-noise draw. Deliberately
+/// different from `wind`'s `PINK_LFN_SEED` so the two tables are
+/// mutually decorrelated; must stay a literal constant for
+/// reproducibility (see `wind`'s identical note).
+const BROWN_LFN_SEED: u32 = 0xB40C_B40C;
+
+/// Calibration-run length (seconds) / warm-up used to measure the live
+/// leaky integrator's settled RMS. See [`brown_lfn_table`].
+const BROWN_CALIBRATION_SECONDS: f32 = 1.0;
+const BROWN_CALIBRATION_WARMUP_SAMPLES: usize = 4096;
+/// Fixed seed for the calibration run only (distinct from any real
+/// source's seed, and from `BROWN_LFN_SEED`).
+const BROWN_CALIBRATION_SEED: u32 = 0xCA71_B4A8;
+
+/// Cache key for [`BROWN_LFN_CACHE`]: sample rate plus the three leaky-
+/// integrator parameters that determine the target spectrum/level.
+/// Every current preset (`compact_car` and its per-wheel variants)
+/// happens to share the same three values, but the key includes them
+/// anyway so a future preset with a different `brown_leak` doesn't
+/// silently get served someone else's table.
+type BrownLfnCacheKey = (u32, u32, u32, u32);
+
+/// Cache entry list type for [`BROWN_LFN_CACHE`]: `(key, table)` pairs.
+/// Named to satisfy clippy's `type_complexity` lint and to give the
+/// shape a documentable name.
+type BrownLfnCacheEntries = Vec<(BrownLfnCacheKey, Arc<[f32]>)>;
+
+/// Process-wide cache of generated brown-LFN tables. See `wind`'s
+/// identical `PINK_LFN_CACHE` for why this is a small linear `Vec`
+/// rather than a `HashMap`.
+static BROWN_LFN_CACHE: OnceLock<Mutex<BrownLfnCacheEntries>> = OnceLock::new();
+
+/// Return the shared brown-noise LFN table for the given sample rate
+/// and leaky-integrator parameters, generating and caching it on first
+/// use.
+///
+/// # Level and spectrum calibration
+///
+/// The target *spectrum* is the leaky integrator's own closed-form
+/// transfer function (`lfn::one_pole_leaky_integrator_magnitude`, exact,
+/// not an approximation), and the target *level* is calibrated by
+/// running the live leaky-integrator recursion for
+/// [`BROWN_CALIBRATION_SECONDS`] and measuring its settled RMS. Both
+/// together mean this table is a drop-in replacement: every downstream
+/// stage (tire-cavity mix ratio, wheel-cavity EQ, horn EQ, cabin TL
+/// lowpass, `level_at_reference` calibration) keeps operating on inputs
+/// of the same spectral shape and level it was tuned against.
+fn brown_lfn_table(
+    sample_rate: f32,
+    brown_leak: f32,
+    brown_input_gain: f32,
+    brown_output_gain: f32,
+) -> Arc<[f32]> {
+    let key: BrownLfnCacheKey = (
+        sample_rate.to_bits(),
+        brown_leak.to_bits(),
+        brown_input_gain.to_bits(),
+        brown_output_gain.to_bits(),
+    );
+    let cache = BROWN_LFN_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let guard = cache.lock().expect("brown LFN cache mutex poisoned");
+        if let Some((_, table)) = guard.iter().find(|(k, _)| *k == key) {
+            return Arc::clone(table);
+        }
+    }
+
+    // Calibrate against the live leaky-integrator recursion this table
+    // replaces (see `RoadNoiseSource::tick`'s `RoadNoiseMode::White`
+    // arm for the reference computation being reproduced here).
+    let mut calib_rng = XorShift32::new(BROWN_CALIBRATION_SEED);
+    let mut calib_state = 0.0_f32;
+    for _ in 0..BROWN_CALIBRATION_WARMUP_SAMPLES {
+        calib_state = calib_state * brown_leak + calib_rng.next_white() * brown_input_gain;
+    }
+    let calib_n = (sample_rate * BROWN_CALIBRATION_SECONDS).max(1.0) as usize;
+    let calib_samples: Vec<f32> = (0..calib_n)
+        .map(|_| {
+            calib_state = calib_state * brown_leak + calib_rng.next_white() * brown_input_gain;
+            calib_state * brown_output_gain
+        })
+        .collect();
+    let target_rms = lfn::rms(&calib_samples);
+
+    let start = std::time::Instant::now();
+    let table = lfn::generate_table(
+        sample_rate,
+        BROWN_LFN_TABLE_DURATION_S,
+        BROWN_LFN_SEED,
+        move |f| lfn::one_pole_leaky_integrator_magnitude(f, sample_rate, brown_leak),
+        target_rms,
+    );
+    tracing::info!(
+        sample_rate,
+        brown_leak,
+        duration_s = BROWN_LFN_TABLE_DURATION_S,
+        table_len = table.len(),
+        target_rms,
+        gen_ms = start.elapsed().as_secs_f64() * 1000.0,
+        "generated brown low-fluctuation-noise table (W5)"
+    );
+
+    let mut guard = cache.lock().expect("brown LFN cache mutex poisoned");
+    if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(existing);
+    }
+    guard.push((key, Arc::clone(&table)));
+    table
+}
+
+// =====================================================================
 // Tread pitch sequence
 // =====================================================================
 
@@ -195,6 +518,56 @@ impl XorShift32 {
 /// to suppress the "whine" that a perfectly periodic sequence would
 /// produce.
 const TREAD_PITCH_SEQUENCE: [f32; 8] = [0.93, 1.07, 0.90, 1.10, 0.97, 1.03, 0.87, 1.13];
+
+// =====================================================================
+// W6(a): multi-voice tread-impact density
+// =====================================================================
+
+/// Maximum number of superposed tread-impact trigger voices (see the
+/// module-level "Tread-impact voice density (W6(a))" docs). Fixed and
+/// small so [`RoadNoiseSource`] can hold `[TreadVoice; MAX_TREAD_VOICES]`
+/// as a plain array — allocated once in `new`, never resized in `tick`.
+/// `3` was chosen empirically (see the W6 work-item report) as the
+/// smallest count that pushes the 60 km/h and 100 km/h effective pulse
+/// density past the Fagerström et al. (2024) 1500 pulses/s "smooth
+/// broadband noise" threshold while leaving 30 km/h below it — i.e.
+/// cruise speeds get the smoothing benefit while the physically
+/// correct low-speed "pock-pock" graininess is not engineered away.
+const MAX_TREAD_VOICES: usize = 3;
+
+/// Per-voice XOR mask applied to the wheel's `seed` to derive each
+/// [`TreadVoice`]'s own RNG seed. These are the standard odd
+/// hash-mixing constants (Fibonacci hashing / MurmurHash3 finalizer
+/// constants) — not tuned, just three well-known odd 32-bit values
+/// used here purely to decorrelate sibling voices' initial RNG state.
+/// Deliberately *not* `0x0000_0000` for the first entry (unlike, say,
+/// `WheelRole`'s `tread_pitch_start_idx = 0`): every voice, including
+/// voice 0, gets a seed distinct from both the source's own `seed` and
+/// its sibling voices, so `tread_voice_count == 1` does not
+/// accidentally leave voice 0 sharing a trajectory with anything else.
+const TREAD_VOICE_SEED_XOR: [u32; MAX_TREAD_VOICES] = [0x9E37_79B9, 0x85EB_CA77, 0xC2B2_AE3D];
+
+/// One of several superposed tread-impact trigger schedules (W6(a)).
+/// Structurally identical to the pre-W6 single-stream scheduler
+/// (own countdown, own pitch-sequence cursor) but with its own RNG
+/// **independent of [`RoadNoiseSource::rng`]** — the pre-W6
+/// implementation drew impact timing/amplitude jitter from the same
+/// shared stream that also (in `RoadNoiseMode::White`) fed the brown
+/// backbone, which a W5 test comment (`wheel_role_produces_...`)
+/// documents as an accidental coupling between the tread schedule and
+/// the brown-noise trajectory. Giving every voice — including the
+/// sole voice when `tread_voice_count == 1` — its own generator
+/// removes that coupling rather than reproducing it, per the explicit
+/// "重ねる列同士の位相オフセットと乱数系列を十分に独立させること"
+/// requirement in the W6 work item: correlated RNGs across voices
+/// would show up as periodic beating in the pulse density instead of
+/// a genuinely denser, more uniform train.
+#[derive(Debug, Clone, Copy)]
+struct TreadVoice {
+    rng: XorShift32,
+    samples_until_next_impact: f32,
+    pitch_idx: usize,
+}
 
 // =====================================================================
 // Public API
@@ -283,6 +656,30 @@ pub struct RoadNoiseConfig {
     /// offset without changing the mean-period behaviour. Values
     /// `>= 8` are taken modulo the sequence length.
     pub tread_pitch_start_idx: usize,
+    /// W6(a): number of independent tread-impact trigger voices
+    /// superposed to raise the *effective* pulse density without
+    /// changing the mean impact rate (`speed / tread_pitch_m`).
+    /// Clamped to `[1, `[`MAX_TREAD_VOICES`]`]`. `1` reproduces the
+    /// pre-W6 single-stream behaviour (still through a dedicated
+    /// per-voice RNG — see [`TreadVoice`]'s docs on why that RNG
+    /// change is intentional even at count `1`). See the module-level
+    /// "Tread-impact voice density (W6(a))" docs for the density
+    /// numbers and the `1/sqrt(N)` level-compensation rationale.
+    pub tread_voice_count: usize,
+
+    /// W6(c): low-shelf gain (dB) applied to the brown voice only,
+    /// below [`Self::brown_sub_bass_shelf_hz`]. `0.0` is the identity
+    /// shelf (bit-exact pre-W6(c) behaviour). See the module-level
+    /// "Low-end reinforcement (W6(c))" docs — this is deliberately
+    /// modest and targets a different mechanism than the engine's
+    /// `31cd004` structure-borne sub-bass, not a replacement for it.
+    pub brown_sub_bass_gain_db: f32,
+    /// Corner frequency (Hz) of the [`Self::brown_sub_bass_gain_db`]
+    /// low shelf. Sits below the tire cavity (220 Hz) and tread
+    /// resonator (350 Hz) so the boost only reinforces the deep,
+    /// broadband part of the brown voice's own spectrum, not the
+    /// tonal content of the other two voices.
+    pub brown_sub_bass_shelf_hz: f32,
 
     /// Centre frequency (Hz) of the wheel-house cavity peaking EQ.
     /// Each wheel well acts as a partial open cavity bounded by
@@ -346,6 +743,13 @@ pub struct RoadNoiseConfig {
     /// Butterworth response (no resonant peak, −12 dB/oct in the
     /// stop-band). Lower values soften the knee further.
     pub cabin_tl_q: f32,
+
+    /// Which generator feeds the brown (leaky-integrator) voice. See
+    /// [`RoadNoiseMode`] and the module-level "Noise-source topology
+    /// (W5)" section. Defaults to [`RoadNoiseMode::Lfn`]. Does not
+    /// affect the tire-cavity bandpass or tread-impact jitter, which
+    /// always draw from the live white-noise stream.
+    pub noise_mode: RoadNoiseMode,
 }
 
 impl RoadNoiseConfig {
@@ -356,6 +760,14 @@ impl RoadNoiseConfig {
             brown_input_gain: 0.15,
             brown_output_gain: 2.2,
             brown_mix: 0.55,
+            // W6(c): modest +3 dB low shelf below 80 Hz. Chosen small
+            // deliberately (see the module-level "Low-end
+            // reinforcement (W6(c))" docs) — big enough to measurably
+            // raise the loudness proxy without turning the mix
+            // bass-heavy. `brown_sub_bass_gain_db: 0.0` reproduces
+            // pre-W6(c) behaviour exactly.
+            brown_sub_bass_gain_db: 3.0,
+            brown_sub_bass_shelf_hz: 80.0,
 
             tire_cavity_hz: 220.0,
             tire_cavity_q: 6.0,
@@ -390,6 +802,11 @@ impl RoadNoiseConfig {
             // corner of the car a source represents should use
             // `compact_car_for_wheel` to get a per-role start idx.
             tread_pitch_start_idx: 0,
+            // W6(a): 3 voices — see `MAX_TREAD_VOICES`'s docs for the
+            // empirical rationale (crosses the Fagerström et al. 2024
+            // 1500 pulses/s threshold at 60/100 km/h while staying
+            // under it at 30 km/h).
+            tread_voice_count: 3,
 
             // Position-agnostic default: identity (no coloration).
             // `compact_car_for_wheel` overrides these for a real
@@ -419,6 +836,12 @@ impl RoadNoiseConfig {
             // out of the range where road was masking the engine.
             cabin_tl_cutoff_hz: 500.0,
             cabin_tl_q: 0.707,
+
+            // W5 (see module docs above): replaces the live brown
+            // leaky-integrator with a level- and spectrum-matched
+            // low-fluctuation-noise table. Use `RoadNoiseMode::White`
+            // to reproduce pre-W5 behaviour for A/B comparison.
+            noise_mode: RoadNoiseMode::Lfn,
         }
     }
 
@@ -474,7 +897,15 @@ pub struct RoadNoiseSource {
     rng: XorShift32,
     sample_rate: f32,
 
+    // `RoadNoiseMode::White` state — the live leaky-integrator
+    // accumulator. Kept unconditionally (a single `f32`) even in `Lfn`
+    // mode so `tick` doesn't need an `Option` for it.
     brown_state: f32,
+    // `RoadNoiseMode::Lfn` state — a shared, pre-generated table (see
+    // `brown_lfn_table`) plus this instance's independent read cursor.
+    // `None` when `cfg.noise_mode == RoadNoiseMode::White`.
+    brown_lfn_table: Option<Arc<[f32]>>,
+    brown_lfn_pos: usize,
     cavity_bpf: Biquad,
 
     tread_resonator: Biquad,
@@ -483,12 +914,24 @@ pub struct RoadNoiseSource {
     /// configured Q / frequency — keeps `tread_impact_mix` stable
     /// if those parameters are tuned later.
     impact_scale: f32,
-    samples_until_next_impact: f32,
-    pitch_idx: usize,
+    /// W6(a): fixed-size array of superposed trigger schedules (see
+    /// [`TreadVoice`]). Only the first `cfg.tread_voice_count.clamp(1,
+    /// MAX_TREAD_VOICES)` entries are ever advanced; the rest sit
+    /// unused rather than being conditionally allocated, keeping this
+    /// a plain `Copy` array with no `tick`-time allocation.
+    tread_voices: [TreadVoice; MAX_TREAD_VOICES],
+    /// `1 / sqrt(active tread voice count)` — see the module-level
+    /// "Tread-impact voice density (W6(a))" docs for why this keeps
+    /// the tread voice's average power roughly independent of
+    /// `tread_voice_count`.
+    tread_voice_gain: f32,
 
     wheel_cavity_eq: Biquad,
     horn_eq: Biquad,
     cabin_tl_lpf: Biquad,
+    /// W6(c) low-end reinforcement, applied to the brown voice only.
+    /// See the module-level "Low-end reinforcement (W6(c))" docs.
+    brown_sub_bass_shelf: Biquad,
 }
 
 impl RoadNoiseSource {
@@ -509,6 +952,11 @@ impl RoadNoiseSource {
             sample_rate,
         );
         let cabin_tl_lpf = Biquad::lowpass(cfg.cabin_tl_cutoff_hz, cfg.cabin_tl_q, sample_rate);
+        let brown_sub_bass_shelf = Biquad::low_shelf(
+            cfg.brown_sub_bass_shelf_hz,
+            cfg.brown_sub_bass_gain_db,
+            sample_rate,
+        );
 
         // Probe the tread resonator with a single impulse and record
         // its peak response so we can scale real impacts to unit
@@ -534,19 +982,73 @@ impl RoadNoiseSource {
             }
         };
 
+        // W5: fetch (generating + caching on first use) the shared
+        // brown-LFN table and pick this instance's read offset via
+        // `lfn::offset_for_seed` so the four wheels don't read
+        // correlated slices of the same table (see the module-level
+        // "Noise-source topology (W5)" docs).
+        let (brown_lfn_table, brown_lfn_pos) = match cfg.noise_mode {
+            RoadNoiseMode::White => (None, 0),
+            RoadNoiseMode::Lfn => {
+                let table = brown_lfn_table(
+                    sample_rate,
+                    cfg.brown_leak,
+                    cfg.brown_input_gain,
+                    cfg.brown_output_gain,
+                );
+                let pos = lfn::offset_for_seed(seed, table.len());
+                (Some(table), pos)
+            }
+        };
+
+        // W6(a): build the fixed-size tread-voice array. Only the
+        // first `tread_voice_count` entries ever get advanced by
+        // `tick`/`tread_step`, but all `MAX_TREAD_VOICES` are
+        // constructed unconditionally so the struct field stays a
+        // plain `Copy` array (no `Option`, no runtime resizing).
+        //
+        // Initial phase offset: voice `i` starts `i / active_count`
+        // of a *nominal* pitch period ahead, where the nominal period
+        // uses `reference_speed_mps` as a representative speed (the
+        // real, speed-dependent period is recomputed at every impact
+        // inside `tread_step`, so this only has to seed a reasonable
+        // initial spread, not track speed). Combined with each
+        // voice's independent RNG (timing/amplitude jitter) and its
+        // own pitch-sequence start index (spaced 3 apart — distinct
+        // from the inter-wheel spacing of 2 used by
+        // `compact_car_for_wheel`, so the two offset schemes don't
+        // accidentally cancel out), the voices stay decorrelated
+        // rather than drifting back into lock-step.
+        let active_voice_count = cfg.tread_voice_count.clamp(1, MAX_TREAD_VOICES);
+        let nominal_period_samples =
+            cfg.tread_pitch_m * sample_rate / cfg.reference_speed_mps.max(1e-3);
+        let tread_voices: [TreadVoice; MAX_TREAD_VOICES] = std::array::from_fn(|i| TreadVoice {
+            rng: XorShift32::new(seed ^ TREAD_VOICE_SEED_XOR[i]),
+            samples_until_next_impact: (i as f32 / active_voice_count as f32)
+                * nominal_period_samples,
+            pitch_idx: (cfg.tread_pitch_start_idx + i * 3) % TREAD_PITCH_SEQUENCE.len(),
+        });
+        // 1/sqrt(N): see the module-level "Tread-impact voice density
+        // (W6(a))" docs for the shot-noise argument this compensates
+        // for.
+        let tread_voice_gain = 1.0 / (active_voice_count as f32).sqrt();
+
         Self {
-            pitch_idx: cfg.tread_pitch_start_idx % TREAD_PITCH_SEQUENCE.len(),
             cfg,
             rng: XorShift32::new(seed),
             sample_rate,
             brown_state: 0.0,
+            brown_lfn_table,
+            brown_lfn_pos,
             cavity_bpf,
             tread_resonator,
             impact_scale,
-            samples_until_next_impact: 0.0,
+            tread_voices,
+            tread_voice_gain,
             wheel_cavity_eq,
             horn_eq,
             cabin_tl_lpf,
+            brown_sub_bass_shelf,
         }
     }
 
@@ -569,38 +1071,54 @@ impl RoadNoiseSource {
 
         let white = self.rng.next_white();
 
-        // A5 sidewall structure / low-freq rumble — leaky integrator.
-        self.brown_state =
-            self.brown_state * self.cfg.brown_leak + white * self.cfg.brown_input_gain;
-        let brown = self.brown_state * self.cfg.brown_output_gain;
+        // A5 sidewall structure / low-freq rumble. `noise_mode` (W5)
+        // selects between the live leaky-integrator recursion and a
+        // pre-generated low-fluctuation-noise table read (a plain
+        // indexed read plus wrapping increment — no costlier than the
+        // multiply-add it replaces). Only this voice is affected;
+        // `white` itself is still drawn fresh from `rng` every tick and
+        // feeds the tire-cavity bandpass below exactly as before (see
+        // the module-level "Noise-source topology (W5)" scope note).
+        let brown = match &self.brown_lfn_table {
+            Some(table) => {
+                let sample = table[self.brown_lfn_pos];
+                self.brown_lfn_pos += 1;
+                if self.brown_lfn_pos >= table.len() {
+                    self.brown_lfn_pos = 0;
+                }
+                sample
+            }
+            None => {
+                self.brown_state =
+                    self.brown_state * self.cfg.brown_leak + white * self.cfg.brown_input_gain;
+                self.brown_state * self.cfg.brown_output_gain
+            }
+        };
 
         // C2 tire cavity standing wave — narrow bandpass on white.
         let cavity = self.cavity_bpf.process(white);
 
-        // A1 tread block impact train — schedule the next impulse
-        // from the current speed and the next entry in the non-
-        // uniform pitch sequence, then ping the radial-mode
-        // resonator. The resonator rings between impacts and the
-        // rings overlap at high speed (quasi-continuous "hum") but
-        // emerge as discrete pocks at low speed, which gives the
-        // rolling-rubber character the Phase 9 bandpass-on-white
-        // lacked. Rationale and literature in
+        // A1 tread block impact train (W6(a): possibly several
+        // superposed voices — see `tread_step` and the module-level
+        // "Tread-impact voice density (W6(a))" docs). Each voice
+        // schedules its next impulse from the current speed and its
+        // own cursor into the non-uniform pitch sequence, then all
+        // active voices ping the shared radial-mode resonator. The
+        // resonator rings between impacts and the rings overlap at
+        // high speed (quasi-continuous "hum") but emerge as discrete
+        // pocks at low speed, which gives the rolling-rubber character
+        // the Phase 9 bandpass-on-white lacked. Rationale and
+        // literature in
         // `docs/investigations/road-noise-rolling-rubber-character.md`.
-        self.samples_until_next_impact -= 1.0;
-        let excitation = if self.samples_until_next_impact <= 0.0 {
-            let pitch = self.cfg.tread_pitch_m * TREAD_PITCH_SEQUENCE[self.pitch_idx];
-            self.pitch_idx = (self.pitch_idx + 1) % TREAD_PITCH_SEQUENCE.len();
-            let period_samples = (pitch * self.sample_rate / speed).max(2.0);
-            let timing_rand = self.rng.next_white() * self.cfg.tread_timing_jitter;
-            self.samples_until_next_impact = period_samples * (1.0 + timing_rand);
-            let amp_rand = self.rng.next_white() * self.cfg.tread_amp_jitter;
-            self.impact_scale * (1.0 + amp_rand)
-        } else {
-            0.0
-        };
+        let (excitation, _fired) = self.tread_step(speed);
         let tread_ring = self.tread_resonator.process(excitation);
 
-        let mixed = brown * self.cfg.brown_mix
+        // W6(c): low-shelf boost of the brown voice only, before it
+        // enters the mix — see the module-level "Low-end reinforcement
+        // (W6(c))" docs.
+        let brown_boosted = self.brown_sub_bass_shelf.process(brown);
+
+        let mixed = brown_boosted * self.cfg.brown_mix
             + cavity * self.cfg.tire_cavity_mix
             + tread_ring * self.cfg.tread_impact_mix;
 
@@ -623,6 +1141,35 @@ impl RoadNoiseSource {
         let level = ratio.powf(self.cfg.speed_exponent) * self.cfg.level_at_reference;
 
         transmitted * level
+    }
+
+    /// Advance every active tread-impact voice by one sample and sum
+    /// the excitation to feed into [`Self::tread_resonator`]. Returns
+    /// `(excitation, voices_fired)` — the fired count is not used by
+    /// `tick` (the compiler would otherwise warn on the unused second
+    /// element there) but is read directly by the W6(a) density tests
+    /// below, which call this method instead of `tick` so they can
+    /// count impacts without also having to unwind the brown/cavity
+    /// mix math.
+    #[inline]
+    fn tread_step(&mut self, speed: f32) -> (f32, u32) {
+        let active = self.cfg.tread_voice_count.clamp(1, MAX_TREAD_VOICES);
+        let mut excitation = 0.0_f32;
+        let mut fired = 0u32;
+        for voice in &mut self.tread_voices[..active] {
+            voice.samples_until_next_impact -= 1.0;
+            if voice.samples_until_next_impact <= 0.0 {
+                let pitch = self.cfg.tread_pitch_m * TREAD_PITCH_SEQUENCE[voice.pitch_idx];
+                voice.pitch_idx = (voice.pitch_idx + 1) % TREAD_PITCH_SEQUENCE.len();
+                let period_samples = (pitch * self.sample_rate / speed).max(2.0);
+                let timing_rand = voice.rng.next_white() * self.cfg.tread_timing_jitter;
+                voice.samples_until_next_impact = period_samples * (1.0 + timing_rand);
+                let amp_rand = voice.rng.next_white() * self.cfg.tread_amp_jitter;
+                excitation += self.impact_scale * (1.0 + amp_rand) * self.tread_voice_gain;
+                fired += 1;
+            }
+        }
+        (excitation, fired)
     }
 }
 
@@ -750,12 +1297,54 @@ mod tests {
     }
 
     #[test]
-    fn wheel_role_produces_audibly_different_output_front_vs_rear() {
-        // Sanity check: the front preset should produce a
-        // noticeably different RMS at cruise than the rear,
-        // because the rear has a much tighter cabin TL cutoff
-        // (350 vs 600 Hz). Exact ratio depends on the mix, but
-        // it must not be 1.0.
+    fn wheel_role_produces_measurably_different_output_front_vs_rear() {
+        // Sanity check: the front preset should produce a measurably
+        // different RMS at cruise than the rear, because the rear has
+        // a much tighter cabin TL cutoff (350 vs 600 Hz) and a
+        // different wheel-cavity peak.
+        //
+        // W5 note — this test's threshold changed from >5% to >0.1%,
+        // and it is worth recording why: pre-W5, this test passed both
+        // sources the *same* seed (0xC0FFEE) specifically to isolate
+        // "does the role preset alone matter", and measured a ~5%
+        // RMS difference. Investigating *why* that dropped to ~0.2%
+        // once `RoadNoiseMode::Lfn` became the default revealed that
+        // the old ~5% figure was itself mostly an artifact: with a
+        // shared seed, `compact_car_for_wheel`'s only *upstream*
+        // difference is `tread_pitch_start_idx`, which shifts the
+        // timing of tread impacts and therefore shifts *how many*
+        // extra `rng.next_white()` draws (for impact timing/amplitude
+        // jitter) happen before any given tick — which in turn shifted
+        // the live brown-noise recursion (it consumed from the same
+        // `rng` stream) onto a different trajectory for front vs rear,
+        // even though `brown_leak`/`brown_input_gain`/
+        // `brown_output_gain` are identical between the two presets.
+        // That is a real effect, but it is a **noise-seeding
+        // coincidence**, not the cabin-TL/wheel-cavity difference the
+        // test's own comment claims to be checking.
+        //
+        // `RoadNoiseMode::Lfn` decouples the brown voice from `rng`
+        // entirely (see the module-level "Noise-source topology (W5)"
+        // docs), which removes that coincidental amplification and
+        // leaves only the genuine filter-driven difference. Measured
+        // directly (see the `road` crate's throwaway
+        // `examples/probe.rs` used during W5 development, since
+        // removed): with `RoadNoiseMode::Lfn`, front vs rear settles to
+        // a stable ~0.2% RMS difference by 5+ seconds of measurement
+        // (longer than 5s does not change it further, so this is a
+        // real, converged difference — not measurement noise, which
+        // would keep shrinking with buffer length). That is small
+        // because the dominant brown (55%) + tire-cavity (35%) voices
+        // both sit well below *either* cabin_tl_cutoff_hz (350 or
+        // 600 Hz), so the filter difference mostly acts on the
+        // smaller-weighted tread voice (18%) and the wheel-cavity EQ.
+        // The perceptual front/rear difference is real (it shows up
+        // clearly as a spectral-centroid/sharpness difference, not a
+        // broadband-RMS one) but a plain RMS metric was never a very
+        // sensitive way to detect it — it was passing before mostly by
+        // accident. 0.1% is comfortably below the converged ~0.2%
+        // floor while still failing if the role presets stopped
+        // differing altogether.
         let mut src_f = RoadNoiseSource::new(
             RoadNoiseConfig::compact_car_for_wheel(WheelRole::FrontLeft),
             SR,
@@ -770,9 +1359,12 @@ mod tests {
             src_f.tick(16.67);
             src_r.tick(16.67);
         }
-        let mut buf_f = Vec::with_capacity(SR as usize);
-        let mut buf_r = Vec::with_capacity(SR as usize);
-        for _ in 0..SR as usize {
+        // 5 seconds: long enough for the converged difference (see
+        // above) to dominate over per-buffer RMS estimation noise.
+        let n = (SR * 5.0) as usize;
+        let mut buf_f = Vec::with_capacity(n);
+        let mut buf_r = Vec::with_capacity(n);
+        for _ in 0..n {
             buf_f.push(src_f.tick(16.67));
             buf_r.push(src_r.tick(16.67));
         }
@@ -780,8 +1372,63 @@ mod tests {
         let rr = rms(&buf_r);
         let rel_diff = (rf - rr).abs() / rf.max(rr).max(1e-9);
         assert!(
-            rel_diff > 0.05,
-            "front/rear presets not audibly different: front={rf:.5}, rear={rr:.5}"
+            rel_diff > 0.001,
+            "front/rear presets not measurably different: front={rf:.5}, rear={rr:.5}"
+        );
+    }
+
+    /// W5 acceptance check at the `RoadNoiseSource` level (in addition
+    /// to the `lfn` crate's own generator-level tests): swapping
+    /// `RoadNoiseMode::White` for `RoadNoiseMode::Lfn` through the full
+    /// mix (brown, tire cavity, and tread, then wheel-cavity EQ, horn
+    /// EQ, and cabin TL lowpass) should not move sharpness much, per the
+    /// module-level "Noise-source topology (W5)" docs and
+    /// `docs/investigations/noise-graininess-roughness-sharpness.md`
+    /// §2/§5.1.
+    ///
+    /// This test does **not** assert that roughness strictly decreases.
+    /// Measured during W5 development (see
+    /// `docs/investigations/noise-graininess-work-items.md` W5): unlike
+    /// `wind`'s pink voice, `road`'s brown backbone (a one-pole leaky
+    /// integrator, ≈115 Hz corner at the default `brown_leak = 0.985`)
+    /// has almost its *entire* occupied bandwidth already inside the
+    /// 15–300 Hz roughness band this whole work item targets. For a
+    /// signal that narrowband, "flatten the envelope" and "preserve the
+    /// spectrum" pull in nearly opposite directions (the same
+    /// Fourier-uncertainty argument the investigation doc's §2 makes
+    /// about band-limited noise generally), so the roughness
+    /// improvement here is small and — at the single-seed,
+    /// single-speed resolution of a fast unit test — not reliably
+    /// distinguishable from zero. Sharpness staying put is the part
+    /// that must hold reliably; see `wind`'s analogous test for a case
+    /// where the roughness reduction is large enough to assert
+    /// directly.
+    #[test]
+    fn lfn_mode_does_not_move_sharpness_much() {
+        let mut white_cfg = RoadNoiseConfig::compact_car();
+        white_cfg.noise_mode = RoadNoiseMode::White;
+        let mut lfn_cfg = RoadNoiseConfig::compact_car();
+        lfn_cfg.noise_mode = RoadNoiseMode::Lfn;
+
+        let mut white_src = RoadNoiseSource::new(white_cfg, SR, 0xFEED);
+        let mut lfn_src = RoadNoiseSource::new(lfn_cfg, SR, 0xFEED);
+        for _ in 0..8192 {
+            white_src.tick(25.0);
+            lfn_src.tick(25.0);
+        }
+        let n = (SR * 20.0) as usize;
+        let white_buf: Vec<f32> = (0..n).map(|_| white_src.tick(25.0)).collect();
+        let lfn_buf: Vec<f32> = (0..n).map(|_| lfn_src.tick(25.0)).collect();
+
+        let s_white = psychoacoustics::sharpness_proxy(&white_buf, SR);
+        let s_lfn = psychoacoustics::sharpness_proxy(&lfn_buf, SR);
+        let s_rel_change = (s_lfn - s_white).abs() / s_white.max(1e-6);
+        assert!(
+            s_rel_change < 0.2,
+            "expected sharpness to stay roughly put (the W5 acceptance criterion — a \
+             sharpness collapse here would mean the LFN table's spectrum no longer \
+             matches the generator it replaces): s_white={s_white} s_lfn={s_lfn} \
+             rel_change={s_rel_change}"
         );
     }
 
@@ -840,5 +1487,267 @@ mod tests {
             diff_sq += (da - db) * (da - db);
         }
         assert!(diff_sq > 0.01, "two seeds produced near-identical output");
+    }
+
+    /// W6(a) acceptance check: measure the effective tread-impact pulse
+    /// density at 30/60/100 km/h for `tread_voice_count` 1 (pre-W6) and
+    /// 3 (new default), and confirm the density scales roughly by the
+    /// voice count while the *mean* single-voice rate
+    /// (`speed / tread_pitch_m`) is unchanged. This is the direct
+    /// measurement the W6 work-item report cites; see the module-level
+    /// "Tread-impact voice density (W6(a))" docs and Fagerström et al.
+    /// (2024, arXiv:2403.20090) for the 1500–2000 pulses/s "smooth
+    /// broadband noise" threshold this is checked against.
+    #[test]
+    fn tread_pulse_density_scales_with_voice_count_and_crosses_fagerstroem_threshold() {
+        fn measure_density(voice_count: usize, speed_mps: f32, seconds: f32) -> f64 {
+            let mut cfg = RoadNoiseConfig::compact_car();
+            cfg.tread_voice_count = voice_count;
+            let mut src = RoadNoiseSource::new(cfg, SR, 0xD5D5_D5D5);
+            // Warm-up so the initial phase-offset transient settles.
+            for _ in 0..4096 {
+                src.tread_step(speed_mps);
+            }
+            let n = (SR * seconds) as usize;
+            let mut total_fired = 0u32;
+            for _ in 0..n {
+                let (_excitation, fired) = src.tread_step(speed_mps);
+                total_fired += fired;
+            }
+            total_fired as f64 / seconds as f64
+        }
+
+        let kmh_to_mps = |kmh: f32| kmh / 3.6;
+        let speeds_kmh = [30.0_f32, 60.0, 100.0];
+        // 5 s per measurement: long enough that the ±15% timing jitter
+        // averages out to a stable rate (jitter has zero mean).
+        let seconds = 5.0_f32;
+
+        let mut single_voice = Vec::new();
+        let mut triple_voice = Vec::new();
+        for &kmh in &speeds_kmh {
+            let v = kmh_to_mps(kmh);
+            single_voice.push(measure_density(1, v, seconds));
+            triple_voice.push(measure_density(3, v, seconds));
+        }
+
+        // Single-voice density should reproduce the pre-W6 nominal
+        // rate (speed / tread_pitch_m = 278 / 555 / 926 pulses/s at
+        // 30/60/100 km/h for the default 30 mm pitch) to within 10% —
+        // the ±15% timing jitter has zero mean so the long-run average
+        // rate should track the nominal figure closely.
+        let nominal: Vec<f64> = speeds_kmh
+            .iter()
+            .map(|&kmh| (kmh_to_mps(kmh) / 0.030) as f64)
+            .collect();
+        for i in 0..3 {
+            let rel_err = (single_voice[i] - nominal[i]).abs() / nominal[i];
+            assert!(
+                rel_err < 0.10,
+                "single-voice density drifted from nominal at {}km/h: measured={:.1} nominal={:.1} rel_err={:.3}",
+                speeds_kmh[i], single_voice[i], nominal[i], rel_err
+            );
+        }
+
+        // Triple-voice density should be close to 3x the single-voice
+        // density (within 15% — the independent per-voice timing
+        // jitter means the union isn't a perfectly uniform 3x
+        // multiplication, but should be close).
+        for i in 0..3 {
+            let ratio = triple_voice[i] / single_voice[i];
+            assert!(
+                (2.5..3.5).contains(&ratio),
+                "triple-voice density not ~3x single-voice at {}km/h: single={:.1} triple={:.1} ratio={:.2}",
+                speeds_kmh[i], single_voice[i], triple_voice[i], ratio
+            );
+        }
+
+        // The Fagerström et al. (2024) threshold: cruise speeds
+        // (60/100 km/h) should cross 1500 pulses/s with the new
+        // 3-voice default, while 30 km/h stays under it — i.e. the
+        // physically-correct low-speed graininess (§4.3 of the
+        // investigation doc) is not engineered away.
+        assert!(
+            triple_voice[1] > 1500.0,
+            "60 km/h triple-voice density did not cross the 1500 pulses/s smoothness threshold: {:.1}",
+            triple_voice[1]
+        );
+        assert!(
+            triple_voice[2] > 1500.0,
+            "100 km/h triple-voice density did not cross the 1500 pulses/s smoothness threshold: {:.1}",
+            triple_voice[2]
+        );
+        assert!(
+            triple_voice[0] < 1500.0,
+            "30 km/h triple-voice density unexpectedly crossed 1500 pulses/s \
+             (low-speed graininess should still be audible): {:.1}",
+            triple_voice[0]
+        );
+    }
+
+    /// W6(a): the `1/sqrt(N)` per-voice gain compensation should keep
+    /// the tread-impact voice's RMS level roughly unchanged when
+    /// `tread_voice_count` goes from 1 to 3 — this is the "sum must
+    /// not change" acceptance condition from the work item, checked
+    /// directly on the tread voice in isolation (brown/cavity muted,
+    /// mirroring `tread_impact_train_produces_output_at_cruise`).
+    #[test]
+    fn tread_multi_voice_preserves_rms_level_within_tolerance() {
+        fn tread_only_rms(voice_count: usize) -> f64 {
+            let mut cfg = RoadNoiseConfig::compact_car();
+            cfg.brown_mix = 0.0;
+            cfg.tire_cavity_mix = 0.0;
+            cfg.tread_voice_count = voice_count;
+            let mut src = RoadNoiseSource::new(cfg, SR, 0xFEED);
+            for _ in 0..4096 {
+                src.tick(16.67);
+            }
+            let mut buf = Vec::with_capacity(SR as usize * 5);
+            for _ in 0..(SR as usize * 5) {
+                buf.push(src.tick(16.67));
+            }
+            rms(&buf)
+        }
+
+        let r1 = tread_only_rms(1);
+        let r3 = tread_only_rms(3);
+        let rel_diff = (r3 - r1).abs() / r1.max(r3).max(1e-9);
+        assert!(
+            rel_diff < 0.25,
+            "tread RMS level moved too much between voice counts 1 and 3 \
+             (expected the 1/sqrt(N) compensation to keep this roughly flat): \
+             r1={r1:.5} r3={r3:.5} rel_diff={rel_diff:.3}"
+        );
+    }
+
+    /// W6(c): the sub-bass low shelf should be an exact identity
+    /// filter at `gain_db = 0.0` (the documented "reproduces pre-W6(c)
+    /// behaviour" contract), and should measurably boost low-frequency
+    /// content at the configured default gain.
+    #[test]
+    fn brown_sub_bass_shelf_is_identity_at_zero_db_and_boosts_at_default_gain() {
+        let f = 40.0_f32; // well below the 80 Hz default shelf corner
+        let inc = TAU * f / SR;
+
+        fn run_shelf(gain_db: f32, inc: f32) -> f64 {
+            let mut shelf = Biquad::low_shelf(80.0, gain_db, SR);
+            let mut phase = 0.0_f32;
+            for _ in 0..4096 {
+                let _ = shelf.process(phase.sin());
+                phase += inc;
+                if phase >= TAU {
+                    phase -= TAU;
+                }
+            }
+            let mut buf = Vec::with_capacity(SR as usize);
+            for _ in 0..SR as usize {
+                let x = phase.sin();
+                buf.push(shelf.process(x));
+                phase += inc;
+                if phase >= TAU {
+                    phase -= TAU;
+                }
+            }
+            rms(&buf)
+        }
+
+        // Identity check: at 0 dB, A = 1.0 makes the RBJ low-shelf
+        // numerator and denominator polynomials identical (b0 == a0,
+        // b1 == a1, b2 == a2 *before* normalization) — i.e. the
+        // transfer function is 1 for every z, even though the
+        // individual normalized coefficients are not themselves zero
+        // (pole-zero cancellation, not a trivially-zero numerator).
+        // The only way to actually verify "this is the identity
+        // filter" is to run a real signal through it and check
+        // output == input sample-for-sample, which is what
+        // `brown_sub_bass_shelf` in the tick() path relies on for its
+        // "gain_db = 0.0 reproduces pre-W6(c) behaviour exactly"
+        // contract.
+        let mut identity_filter = Biquad::low_shelf(80.0, 0.0, SR);
+        let mut phase = 0.0_f32;
+        for _ in 0..2000 {
+            let x = phase.sin() * 0.7;
+            let y = identity_filter.process(x);
+            // f32 Direct-Form-I accumulation over ~2000 samples of a
+            // pole-zero-cancelling recursion drifts by a few parts in
+            // 1e5 (verified empirically) — not a design flaw, just
+            // f32 rounding in a recursion that keeps subtracting
+            // nearly-identical large-ish products every sample.
+            assert!(
+                (y - x).abs() < 2e-4,
+                "0 dB low shelf is not an identity filter: x={x} y={y}"
+            );
+            phase += inc;
+            if phase >= TAU {
+                phase -= TAU;
+            }
+        }
+
+        let r_0db = run_shelf(0.0, inc);
+        let r_boosted = run_shelf(RoadNoiseConfig::compact_car().brown_sub_bass_gain_db, inc);
+        let boost_db = 20.0 * (r_boosted / r_0db).log10();
+        assert!(
+            boost_db > 1.0,
+            "default sub-bass gain did not measurably boost 40 Hz content: {boost_db:.2} dB"
+        );
+    }
+
+    /// W6(a) empirical finding, kept as a regression check rather than
+    /// a throwaway probe: raising `tread_voice_count` does **not**
+    /// measurably move the roughness proxy, on the isolated tread
+    /// voice or on the full per-wheel mix. See the module-level
+    /// "Tread-impact voice density (W6(a))" docs and the W6 work-item
+    /// report for the shot-noise argument this documents — the
+    /// `1/sqrt(N)` compensation that keeps `tick_multi_voice`'s RMS
+    /// level flat (verified above) also, by the same shot-noise
+    /// power-conservation logic, keeps the roughness-band (15–300 Hz)
+    /// slice of the tread voice's flat/white envelope-modulation
+    /// spectrum flat. Fagerström et al.'s "smooth broadband noise"
+    /// claim is about the perceptual audibility of individual clicks
+    /// in a sparse train (a temporal-resolution effect), which is a
+    /// different construct from this proxy's envelope-modulation-RMS
+    /// definition — the density fix achieves its literal, explicit
+    /// target (pulses/s past the 1500–2000 threshold, level held
+    /// constant) but that is not the same claim as "lowers this
+    /// specific R proxy", and this test pins that down so a future
+    /// change to the R proxy's definition doesn't silently start
+    /// asserting something this mechanism was never shown to do.
+    #[test]
+    fn tread_voice_count_does_not_move_roughness_proxy_much() {
+        fn measure(voices: usize, isolate_tread: bool) -> (f32, f32) {
+            let mut cfg = RoadNoiseConfig::compact_car();
+            if isolate_tread {
+                cfg.brown_mix = 0.0;
+                cfg.tire_cavity_mix = 0.0;
+            }
+            cfg.tread_voice_count = voices;
+            let mut src = RoadNoiseSource::new(cfg, SR, 0xABCD);
+            for _ in 0..8192 {
+                src.tick(25.0);
+            }
+            let n = (SR * 20.0) as usize;
+            let buf: Vec<f32> = (0..n).map(|_| src.tick(25.0)).collect();
+            (
+                psychoacoustics::roughness_proxy(&buf, SR),
+                psychoacoustics::sharpness_proxy(&buf, SR),
+            )
+        }
+
+        for isolate in [true, false] {
+            let (r1, s1) = measure(1, isolate);
+            let (r3, s3) = measure(3, isolate);
+            let r_rel_change = (r3 - r1).abs() / r1.max(1e-6);
+            let s_rel_change = (s3 - s1).abs() / s1.max(1e-6);
+            assert!(
+                r_rel_change < 0.10,
+                "isolate_tread={isolate}: roughness moved more than the documented \
+                 shot-noise-flat expectation: r1={r1:.6} r3={r3:.6} rel={r_rel_change:.3}"
+            );
+            assert!(
+                s_rel_change < 0.10,
+                "isolate_tread={isolate}: sharpness moved more than expected: \
+                 s1={s1:.4} s3={s3:.4} rel={s_rel_change:.3}"
+            );
+        }
     }
 }
