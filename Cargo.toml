@@ -11,6 +11,7 @@ members = [
     "crates/road",
     "crates/wind",
     "crates/other-vehicles",
+    "crates/psychoacoustics",
     "crates/app",
 ]
 
@@ -34,6 +35,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 thiserror = "1"
 protoc-bin-vendored = "3"
+rustfft = "6"
 
 [profile.dev]
 opt-level = 1
