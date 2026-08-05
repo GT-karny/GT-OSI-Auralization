@@ -1,0 +1,17 @@
+# Pinned dependency set for the MOSQITO analysis pipeline (B3).
+#
+# Deliberately fully pinned: the whole point of this pipeline is to
+# produce ABSOLUTE acum / asper / sone values that are compared against
+# published literature and against each other across A/B runs. A silent
+# upgrade of MOSQITO (or of the numpy/scipy underneath it) would move
+# those numbers without any change to the synthesizer, which would be
+# indistinguishable from a real regression.
+#
+# Install (Windows — `python` is not on PATH, `py` is):
+#   py -m venv tools/psychoacoustics/.venv
+#   tools\psychoacoustics\.venv\Scripts\python.exe -m pip install -r tools/psychoacoustics/requirements.txt
+mosqito==1.2.1
+numpy==1.26.4
+scipy==1.11.4
+SciDataTool==2.5.0
+matplotlib==3.8.4

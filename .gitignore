@@ -4,3 +4,6 @@ Cargo.lock.bak
 .vscode/
 .idea/
 tmp/
+# MOSQITO analysis virtualenv (recreate with tools/psychoacoustics/requirements.txt)
+tools/psychoacoustics/.venv/
+__pycache__/
