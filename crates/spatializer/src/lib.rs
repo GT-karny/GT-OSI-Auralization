@@ -27,6 +27,9 @@
 
 use std::f32::consts::{PI, TAU};
 
+pub mod decorrelator;
+pub use decorrelator::{interaural_coherence, VelvetDecorrelator, LEFT_SEED, RIGHT_SEED};
+
 pub mod source {
     /// A spherical-coordinate source position expressed in the
     /// listener-local frame: `azimuth_rad == 0` is dead ahead with
@@ -251,8 +254,7 @@ impl SyntheticBinauralHrtf {
         let shadow = abs_az.sin().abs();
         let full_cutoff = 20_000.0_f32.min(self.sample_rate * 0.45);
         let shadowed_cutoff = 900.0_f32;
-        let contra_cutoff =
-            full_cutoff - shadow * (full_cutoff - shadowed_cutoff);
+        let contra_cutoff = full_cutoff - shadow * (full_cutoff - shadowed_cutoff);
         let ipsi_cutoff = full_cutoff;
 
         if az >= 0.0 {
