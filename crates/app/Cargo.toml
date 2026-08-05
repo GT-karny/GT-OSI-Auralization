@@ -21,6 +21,9 @@ cabin = { path = "../cabin" }
 spatializer = { path = "../spatializer" }
 road = { path = "../road" }
 wind = { path = "../wind" }
+other-vehicles = { path = "../other-vehicles" }
+psychoacoustics = { path = "../psychoacoustics" }
+hound = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }

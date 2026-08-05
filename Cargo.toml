@@ -37,6 +37,7 @@ anyhow = "1"
 thiserror = "1"
 protoc-bin-vendored = "3"
 rustfft = "6"
+hound = "3.5"
 
 [profile.dev]
 opt-level = 1

@@ -13,11 +13,36 @@
 
 use anyhow::Result;
 use audio_engine::AudioEngine;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use spatializer::{SourcePosition, Spatializer, SyntheticBinauralHrtf};
 use std::time::Duration;
 use tracing::info;
-use wind::{WindNoiseConfig, WindNoiseSource};
+use wind::{WindLpfMode, WindNoiseConfig, WindNoiseMode, WindNoiseSource};
+
+/// CLI mirror of [`wind::WindLpfMode`] (clap can't derive `ValueEnum` on
+/// a type in another crate). See W4 in
+/// `docs/investigations/noise-graininess-work-items.md` and the
+/// "Low-pass filter topology" docs in `crates/wind/src/lib.rs`.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum LpfModeArg {
+    /// Pre-W4 behaviour: broken coefficient approximation, filter
+    /// effectively disabled above ~15 kHz. For A/B only.
+    Legacy,
+    /// W4 fix #1 only: correct cutoff, same -6 dB/oct slope.
+    Corrected,
+    /// W4 fix #1 + #2 (default): correct cutoff, -12 dB/oct slope.
+    Steep,
+}
+
+impl From<LpfModeArg> for WindLpfMode {
+    fn from(v: LpfModeArg) -> Self {
+        match v {
+            LpfModeArg::Legacy => WindLpfMode::LegacyApproxOnePole,
+            LpfModeArg::Corrected => WindLpfMode::CorrectedOnePole,
+            LpfModeArg::Steep => WindLpfMode::SteepButterworth,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -40,6 +65,21 @@ struct Args {
     /// Output gain multiplier applied to the summed wind noise.
     #[arg(long, default_value_t = 1.0)]
     gain: f32,
+
+    /// W4 A/B: low-pass filter topology after the pink-noise
+    /// generator. `steep` (default) is the -12 dB/oct fix;
+    /// `corrected` is the cutoff-only fix; `legacy` reproduces the
+    /// pre-W4 broken-coefficient behaviour.
+    #[arg(long, value_enum, default_value_t = LpfModeArg::Steep)]
+    lpf_mode: LpfModeArg,
+
+    /// W5 A/B: which generator feeds the pink-noise voice. `lfn`
+    /// (default) is the low-fluctuation-noise table; `white`
+    /// reproduces the pre-W5 live Kellet pink generator. See
+    /// `docs/investigations/noise-graininess-work-items.md` W5 and the
+    /// "Noise-source topology (W5)" docs in `crates/wind/src/lib.rs`.
+    #[arg(long, default_value = "lfn")]
+    noise_mode: String,
 }
 
 fn wind_positions() -> [SourcePosition; 2] {
@@ -76,19 +116,30 @@ fn main() -> Result<()> {
         seconds = args.seconds,
         sweep_period = args.sweep_period,
         gain = args.gain,
+        lpf_mode = ?args.lpf_mode,
+        noise_mode = %args.noise_mode,
         "starting wind test"
     );
 
     let max_speed = args.max_speed.max(0.1);
     let sweep_period = args.sweep_period.max(0.1);
     let gain = args.gain.max(0.0);
+    let lpf_mode: WindLpfMode = args.lpf_mode.into();
+    let noise_mode = if args.noise_mode.as_str() == "white" {
+        WindNoiseMode::White
+    } else {
+        WindNoiseMode::Lfn
+    };
 
     let engine = AudioEngine::start(move |cfg| {
         let sr = cfg.sample_rate as f32;
         let inv_sr = 1.0 / sr;
 
         let mut sources: [WindNoiseSource; 2] = std::array::from_fn(|i| {
-            WindNoiseSource::new(WindNoiseConfig::compact_car(), sr, WIND_SEEDS[i])
+            let mut cfg = WindNoiseConfig::compact_car();
+            cfg.lpf_mode = lpf_mode;
+            cfg.noise_mode = noise_mode;
+            WindNoiseSource::new(cfg, sr, WIND_SEEDS[i])
         });
         let positions = wind_positions();
         let mut spatials: [SyntheticBinauralHrtf; 2] = std::array::from_fn(|i| {

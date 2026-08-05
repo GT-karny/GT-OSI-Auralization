@@ -14,7 +14,7 @@
 use anyhow::Result;
 use audio_engine::AudioEngine;
 use clap::Parser;
-use road::{RoadNoiseConfig, RoadNoiseSource, WheelRole};
+use road::{RoadNoiseConfig, RoadNoiseMode, RoadNoiseSource, WheelRole};
 use spatializer::{SourcePosition, Spatializer, SyntheticBinauralHrtf};
 use std::time::Duration;
 use tracing::info;
@@ -40,6 +40,31 @@ struct Args {
     /// Output gain multiplier applied to the summed road noise.
     #[arg(long, default_value_t = 1.0)]
     gain: f32,
+
+    /// W5 A/B: which generator feeds the brown (leaky-integrator)
+    /// voice. `lfn` (default) is the low-fluctuation-noise table;
+    /// `white` reproduces the pre-W5 live leaky-integrator generator.
+    /// See `docs/investigations/noise-graininess-work-items.md` W5 and
+    /// the "Noise-source topology (W5)" docs in
+    /// `crates/road/src/lib.rs`.
+    #[arg(long, default_value = "lfn")]
+    noise_mode: String,
+
+    /// W6(a) A/B: number of superposed tread-impact trigger voices per
+    /// wheel (`RoadNoiseConfig::tread_voice_count`). `3` (default)
+    /// raises the effective pulse density above the Fagerström et al.
+    /// (2024) 1500 pulses/s smoothness threshold at 60/100 km/h; `1`
+    /// reproduces the pre-W6 single-stream behaviour. See
+    /// `docs/investigations/noise-graininess-work-items.md` W6(a).
+    #[arg(long, default_value_t = 3)]
+    tread_voice_count: usize,
+
+    /// W6(c) A/B: low-shelf gain (dB) applied to the brown voice only
+    /// (`RoadNoiseConfig::brown_sub_bass_gain_db`). `0.0` reproduces
+    /// pre-W6(c) behaviour. See
+    /// `docs/investigations/noise-graininess-work-items.md` W6(c).
+    #[arg(long, default_value_t = 3.0)]
+    road_sub_bass_gain_db: f32,
 }
 
 fn wheel_positions() -> [SourcePosition; 4] {
@@ -83,8 +108,7 @@ const WHEEL_ROLES: [WheelRole; 4] = [
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(true)
         .compact()
@@ -96,23 +120,35 @@ fn main() -> Result<()> {
         seconds = args.seconds,
         sweep_period = args.sweep_period,
         gain = args.gain,
+        noise_mode = %args.noise_mode,
+        tread_voice_count = args.tread_voice_count,
+        road_sub_bass_gain_db = args.road_sub_bass_gain_db,
         "starting road test"
     );
 
     let max_speed = args.max_speed.max(0.1);
     let sweep_period = args.sweep_period.max(0.1);
     let gain = args.gain.max(0.0);
+    let noise_mode = if args.noise_mode.as_str() == "white" {
+        RoadNoiseMode::White
+    } else {
+        RoadNoiseMode::Lfn
+    };
 
+    let tread_voice_count = args.tread_voice_count;
+    let road_sub_bass_gain_db = args.road_sub_bass_gain_db;
     let engine = AudioEngine::start(move |cfg| {
         let sr = cfg.sample_rate as f32;
         let inv_sr = 1.0 / sr;
 
         let mut sources: [RoadNoiseSource; 4] = std::array::from_fn(|i| {
-            RoadNoiseSource::new(
-                RoadNoiseConfig::compact_car_for_wheel(WHEEL_ROLES[i]),
-                sr,
-                WHEEL_SEEDS[i],
-            )
+            let mut cfg = RoadNoiseConfig::compact_car_for_wheel(WHEEL_ROLES[i]);
+            cfg.noise_mode = noise_mode;
+            // W6(a)/(c) A/B knobs — see
+            // `docs/investigations/noise-graininess-work-items.md` W6.
+            cfg.tread_voice_count = tread_voice_count;
+            cfg.brown_sub_bass_gain_db = road_sub_bass_gain_db;
+            RoadNoiseSource::new(cfg, sr, WHEEL_SEEDS[i])
         });
         let wheels = wheel_positions();
         let mut spatials: [SyntheticBinauralHrtf; 4] = std::array::from_fn(|i| {
