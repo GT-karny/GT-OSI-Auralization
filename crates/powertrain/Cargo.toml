@@ -9,3 +9,14 @@ publish.workspace = true
 [dependencies]
 tracing = { workspace = true }
 combustion = { path = "../combustion" }
+
+[dev-dependencies]
+# CF-1: the crest-factor regression suite (`src/tests/crest_factor.rs`)
+# measures with the *same* `psychoacoustics::crest` primitives the
+# `crest_sweep` binary uses, so the recorded curve in
+# `docs/investigations/engine-order-am-roughness-t3.md` §12 and the
+# values this test guards are the same quantity computed by the same
+# code. Test-only — `psychoacoustics` allocates and must never be
+# reachable from the RT path. No dependency cycle: `psychoacoustics`
+# depends only on `rustfft`.
+psychoacoustics = { path = "../psychoacoustics" }

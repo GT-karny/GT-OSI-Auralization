@@ -7,7 +7,9 @@
 pub(super) use std::f32::consts::TAU;
 
 pub(super) use crate::config::{IceConfig, MAX_CYLINDERS};
-pub(super) use crate::dsp::{asymmetric_tanh, AttackReleaseEnv, Biquad, PinkNoise, XorShift32};
+pub(super) use crate::dsp::{
+    asymmetric_tanh, AttackReleaseEnv, Biquad, Oversampler4x, PinkNoise, XorShift32,
+};
 pub(super) use crate::synth::IceAdditiveSynth;
 
 pub(super) const SR: f32 = 48_000.0;
@@ -102,9 +104,12 @@ pub(super) fn goertzel(x: &[f32], f: f32, sr: f32) -> f32 {
 }
 
 mod base;
+mod crest_factor;
 mod dfco;
 mod exhaust_body;
+mod limiter;
 mod modal;
 mod noise_voices;
 mod phase9;
 mod primitives;
+mod roughness_floor;

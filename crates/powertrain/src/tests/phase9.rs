@@ -52,35 +52,72 @@ fn asymmetric_clipper_adds_even_harmonics_to_a_sine() {
 }
 
 #[test]
-fn phase9_idle_output_clears_impulsive_crest_factor_floor() {
-    // Phase 9 Change 1 core success criterion: removing the
-    // post-mix `asymmetric_tanh` must lift the instantaneous
-    // crest factor of the idle output above the Starck &
-    // Pekkarinen 1987 impulsive-percept floor (≥ 15 dB). The
-    // investigation memo estimated the pre-Phase-9 figure at
-    // ~1.7 dB, so the test is a loud tripwire on regressions
-    // that reintroduce a hard post-mix nonlinearity. 13 dB is
-    // a conservative threshold that still clearly distinguishes
-    // "impulsive engine" (>12 dB) from "sine-wave territory"
-    // (<6 dB) and does not depend on lucky sample alignment
-    // with a single firing peak.
-    let cfg = IceConfig::i4_na();
-    let mut synth = IceAdditiveSynth::new(cfg, SR);
-    // Warm up past filter transients and the idle-mod gate
-    // rise (≈ 1 s at 900 rpm / 0 load from a fresh detector).
-    for _ in 0..((SR * 1.5) as usize) {
-        synth.tick(900.0, 0.0);
+fn phase9_output_clears_impulsive_crest_factor_floor() {
+    // Phase 9 Change 1 core success criterion: removing the post-mix
+    // `asymmetric_tanh` must keep the output's crest factor far away
+    // from the sine-wave/processed-music territory the memo estimated
+    // it had collapsed into (~1.7 dB). This is a tripwire on
+    // regressions that reintroduce a hard post-mix nonlinearity.
+    //
+    // The figure computed here is the **sustained** crest factor
+    // (whole-buffer peak / whole-buffer RMS, broadband, unweighted) —
+    // *not* the Starck & Pekkarinen (1987) instantaneous ≥ 15 dB
+    // threshold this comment used to cite for it. The two are
+    // different measurements; see `tests/crest_factor.rs` and
+    // `docs/investigations/engine-order-am-roughness-t3.md` §12.
+    //
+    // CF-1: this used to check 900 rpm alone, which left the whole
+    // rpm × load surface unguarded — §9.7 of that document. The grid
+    // below spans idle to redline at both a light-cruise and a
+    // full-throttle load. Floors are deliberately coarse tripwires,
+    // not the shipped curve: the shipped curve and its degradation
+    // guard live in `crest_factor::recorded_crest_factor_curve_has_not_degraded`.
+    // 10 dB clears every measured point (the worst, 3000 rpm at WOT,
+    // sits at 11.3 dB) while still being ~8 dB above the value a
+    // reinstated bus tanh would produce.
+    const FLOOR_DB: f64 = 10.0;
+    // The original 900 rpm / zero-load point keeps its stricter
+    // historical bar so this test is a strict superset of the one it
+    // replaces.
+    const IDLE_FLOOR_DB: f64 = 13.0;
+
+    let grid: &[(f32, f32, f64)] = &[
+        (900.0, 0.0, IDLE_FLOOR_DB),
+        (800.0, 0.25, FLOOR_DB),
+        (1200.0, 0.25, FLOOR_DB),
+        (2000.0, 0.25, FLOOR_DB),
+        (3000.0, 0.25, FLOOR_DB),
+        (5000.0, 0.25, FLOOR_DB),
+        (7000.0, 0.25, FLOOR_DB),
+        (800.0, WOT, FLOOR_DB),
+        (1200.0, WOT, FLOOR_DB),
+        (2000.0, WOT, FLOOR_DB),
+        (3000.0, WOT, FLOOR_DB),
+        (5000.0, WOT, FLOOR_DB),
+        (7000.0, WOT, FLOOR_DB),
+    ];
+
+    for &(rpm, load, floor_db) in grid {
+        let mut synth = IceAdditiveSynth::new(IceConfig::i4_na(), SR);
+        // Warm up past filter transients and the idle-mod gate rise
+        // (≈ 1 s at 900 rpm / 0 load from a fresh detector).
+        for _ in 0..((SR * 1.5) as usize) {
+            synth.tick(rpm, load);
+        }
+        let buf: Vec<f32> = (0..SR as usize).map(|_| synth.tick(rpm, load)).collect();
+        let peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        let rms = (buf.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / buf.len() as f64).sqrt();
+        assert!(
+            rms > 1e-4,
+            "output is silent at rpm={rpm} load={load}: rms={rms:.6}"
+        );
+        let crest_db = 20.0 * ((peak as f64) / rms).log10();
+        assert!(
+            crest_db >= floor_db,
+            "Phase 9: sustained crest factor at rpm={rpm} load={load} is {crest_db:.2} dB, \
+             below the {floor_db:.1} dB floor (peak={peak:.4} rms={rms:.4})"
+        );
     }
-    let buf: Vec<f32> = (0..SR as usize).map(|_| synth.tick(900.0, 0.0)).collect();
-    let peak = buf.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
-    let rms = (buf.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / buf.len() as f64).sqrt();
-    assert!(rms > 1e-4, "idle output is silent: rms={rms:.6}");
-    let crest_db = 20.0 * ((peak as f64) / rms).log10();
-    assert!(
-        crest_db >= 13.0,
-        "Phase 9: idle crest factor {crest_db:.2} dB below the 13 dB impulsive floor \
-         (peak={peak:.4} rms={rms:.4})"
-    );
 }
 
 #[test]

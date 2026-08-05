@@ -170,6 +170,78 @@ pub struct IceConfig {
     /// so WOT brings the upper harmonics forward. Typical 0.10–0.18.
     pub pulse_lambda_wot: f32,
 
+    // ---- T3 §6.1/§6.2: rotation-rate-dependent roughness control ----
+    // MOSQITO/Daniel-Weber roughness measurements
+    // (`docs/investigations/engine-order-am-roughness-t3.md`) found the
+    // Phase 7b pulse envelope gates the harmonic stack at ~100%
+    // modulation depth, which reproduces the textbook "1 asper"
+    // stimulus (70 Hz tone, 100% AM) almost exactly whenever `f_fire`
+    // passes through the roughness-sensitivity peak (~70 Hz, I4
+    // ≈2100 rpm) — measured 3.75 asper at 1500 rpm vs. a ≲0.2 asper
+    // in-cabin literature target. Roughness is strongly modulation-
+    // rate-dependent (rises 15→70 Hz, falls off by 300 Hz) while the
+    // crest-factor requirement
+    // (`docs/investigations/engine-sound-visceral-heft-crest-factor.md`,
+    // Starck & Pekkarinen 1987, ≥15 dB instantaneous) is not — and the
+    // two peak at different rpm (idle ~800 rpm vs. roughness max
+    // 1500–2000 rpm). T3 §5.2 exploits that split: lift the envelope
+    // trough (a "floor") and soften the tail decay (`β`) only inside
+    // the rpm band where `f_fire` is in the roughness-sensitive range,
+    // leaving idle (and WOT) bit-identical to the legacy behaviour.
+    /// Master A/B toggle for the T3 §6.1/§6.2 roughness-floor/β-scale
+    /// treatment. **Default `false` — measured to be counterproductive
+    /// and kept only as a documented, reproducible refuted A/B leg**
+    /// (`docs/investigations/engine-order-am-roughness-t3.md` §8).
+    /// MOSQITO Daniel–Weber roughness on the engine stem (normalized to
+    /// 68 dB(A)) at cruise100 (2000 rpm) *rose* from 2.9811 asper
+    /// (legacy) to 3.1905 asper with this leg alone enabled — and the
+    /// decisive test, `pulse_floor_max = 1.0` (envelope contributes
+    /// nothing at all), gives 4.5067 asper, the worst of every
+    /// configuration measured. Root cause: `E'(φ)` multiplies
+    /// `Σₖ aₖ·qᵏ·sin(k·φ_mod)`, whose harmonics are all phase-locked to
+    /// the same firing phase φ, so that sum is itself an impulsive,
+    /// near-100%-modulated pulse train by construction. Raising the
+    /// floor (or lowering β) does not introduce an unmodulated carrier
+    /// to dilute that modulation — it only adds more of the same
+    /// phase-locked impulsive energy on top, which raises RMS/level
+    /// without lowering the modulation index. It also erodes crest
+    /// factor inside the gate band (cruise60 13.111 → 11.937 dB at the
+    /// old shipped defaults) — bad on both axes. Set `true` to
+    /// reproduce that A/B leg for further study.
+    pub use_roughness_pulse_floor: bool,
+    /// Maximum pulse-envelope floor (T3 §6.1), reached when the
+    /// trapezoidal rpm gate `w` (see `pulse_floor_lo_*_hz` /
+    /// `pulse_floor_hi_*_hz`) is `1.0`. Only takes effect when
+    /// `use_roughness_pulse_floor` is `true`; see that field's doc
+    /// comment for why the default leaves this mechanism disabled.
+    pub pulse_floor_max: f32,
+    /// Low edge of the trapezoidal gate's rising ramp, in `f_fire` Hz.
+    /// Below this the floor is exactly `0`. Set to 42 Hz (not the
+    /// round 40 Hz a naive reading of "40–120 Hz" in T3 §6.1 might
+    /// suggest) specifically so that I4 @ 1200 rpm (`f_fire = 40 Hz`)
+    /// and @ 900 rpm (`f_fire = 30 Hz`) both land in the flat `w = 0`
+    /// region — required so `pressure_release_pulse_starts_at_zero_and_decays_by_end_of_cycle`
+    /// (1200 rpm) and `phase9_output_clears_impulsive_crest_factor_floor`
+    /// (900 rpm) keep seeing the legacy bit-identical envelope.
+    pub pulse_floor_lo_start_hz: f32,
+    /// High edge of the rising ramp — `w` reaches `1.0` here and stays
+    /// there until `pulse_floor_hi_full_hz`.
+    pub pulse_floor_lo_full_hz: f32,
+    /// Low edge of the falling ramp — `w` starts decreasing from `1.0`
+    /// above this `f_fire`.
+    pub pulse_floor_hi_full_hz: f32,
+    /// High edge of the falling ramp — `w` is exactly `0` at and above
+    /// this `f_fire` (I4 ≈4500 rpm), clearing WOT.
+    pub pulse_floor_hi_end_hz: f32,
+    /// Multiplier applied to the load-interpolated `β` (tail decay,
+    /// T3 §6.2) at full gate (`w = 1.0`); linearly blended down to
+    /// `1.0` (no change) as `w → 0`. `1.0` disables the β-softening
+    /// half of the treatment while leaving the floor active. Values
+    /// `< 1.0` lengthen the pulse tail so adjacent firings' envelopes
+    /// overlap more, filling in the AM trough physically rather than
+    /// by an additive floor.
+    pub pulse_beta_rough_scale: f32,
+
     // ---- Phase 5: exhaust processing chain ----
     /// Fundamental of the feedback-comb exhaust model (Hz). This sets
     /// the comb delay length to `sample_rate / exhaust_fundamental_hz`.
@@ -281,6 +353,30 @@ pub struct IceConfig {
     /// their full peak-to-RMS ratio.
     /// Range `[0.0, 0.5]`. Set to 0 to bypass entirely.
     pub waveshaper_asymmetry: f32,
+
+    // ---- W2: waveshaper anti-aliasing (noise-graininess pass) ----
+    /// When `true`, both `asymmetric_tanh` call sites in
+    /// `synth.rs` (continuous bus, and the Phase 11 direct-pressure
+    /// path) run through `dsp::Oversampler4x` instead of being
+    /// applied directly at the audio sample rate. `tanh` has
+    /// infinite-order harmonic content, so applying it at 48 kHz
+    /// folds every harmonic above Nyquist back down as an
+    /// *inharmonic* alias — a distortion character that does not
+    /// exist in real engine acoustics and reads as "digital
+    /// grain" / added roughness (R proxy) rather than the tonal
+    /// warmth the waveshaper is there for. See
+    /// `docs/investigations/noise-graininess-roughness-sharpness.md`
+    /// §4.4(a) / §5.2 and work item W2. A/B default is `false`
+    /// (matches all pre-W2 behaviour and every existing preset/test);
+    /// flip on via CLI (`--waveshaper-oversample-4x` in `app`, or the
+    /// `psychoacoustics_test` dev binary's flag of the same name) to
+    /// compare. Introduces a small, fixed FIR group delay (measured
+    /// empirically in `crate::tests::primitives`) and a roughly 4x
+    /// increase in CPU cost of the waveshaping step alone (the
+    /// waveshaper is a tiny fraction of the whole `tick()` budget, so
+    /// this is not expected to threaten the RT budget — see the W2
+    /// report for the measured numbers).
+    pub waveshaper_oversample_4x: bool,
 
     // ---- Phase 7c: DFCO / overrun cue ----
     /// Minimum RPM — as a fraction of `redline_rpm` — at which DFCO
@@ -425,7 +521,6 @@ pub struct IceConfig {
     pub output_gain: f32,
 
     // ---- Phase 11: thermodynamic combustion simulation ----
-
     /// When true, the per-firing envelope `e_phase` is computed by
     /// the thermodynamic combustion simulation (`combustion::EngineSim`)
     /// instead of the Phase 7b closed-form pulse primitive.  Phase 7b
@@ -585,6 +680,24 @@ impl IceConfig {
             // was already dark enough.
             pulse_lambda_idle: 0.25,
             pulse_lambda_wot: 0.20,
+
+            // T3 §6.1/§6.2 roughness-floor / β-scale defaults. Disabled
+            // by default (`false`) — measured counterproductive, see
+            // the doc comment on `use_roughness_pulse_floor` and
+            // `docs/investigations/engine-order-am-roughness-t3.md` §8.
+            // The gate band (42–50 Hz rising, 110–150 Hz falling)
+            // covers I4 1260–4500 rpm, bracketing the measured
+            // roughness peak at 1500–2000 rpm (f_fire 50–66.7 Hz) while
+            // leaving idle (800 rpm, 26.7 Hz) and WOT (6500 rpm,
+            // 216.7 Hz) at `w = 0`. These band-edge values are kept so
+            // the refuted leg remains reproducible via `--pulse-floor`.
+            use_roughness_pulse_floor: false,
+            pulse_floor_max: 0.15,
+            pulse_floor_lo_start_hz: 42.0,
+            pulse_floor_lo_full_hz: 50.0,
+            pulse_floor_hi_full_hz: 110.0,
+            pulse_floor_hi_end_hz: 150.0,
+            pulse_beta_rough_scale: 0.6,
             // Phase 7d (displacement-perception fix): lowered from
             // 117 Hz to 50 Hz. A 117 Hz fundamental implies a pipe
             // of ~1.5 m length at ~350 m/s, which is a motorcycle
@@ -711,6 +824,10 @@ impl IceConfig {
             // body bank above, this is the direct "chest" /
             // "weight" lift the 2 L heft pass targets.
             waveshaper_asymmetry: 0.25,
+            // W2 default: off. Every existing preset / test keeps the
+            // pre-W2 direct (non-oversampled) waveshaper behaviour
+            // unless explicitly opted in via CLI.
+            waveshaper_oversample_4x: false,
             // DFCO engages above ~45% of redline (3150 rpm for this
             // preset). Below that threshold a throttle lift is more
             // likely to be parking or gentle rolling than an

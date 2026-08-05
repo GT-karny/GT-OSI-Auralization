@@ -134,3 +134,136 @@ fn set_bandpass_0db_preserves_delay_line() {
         "delay line was reset by set_bandpass_0db: a_out={a_out} b_out={b_out}"
     );
 }
+
+// ---- W2: Oversampler4x (waveshaper anti-aliasing) ----------------
+//
+// docs/investigations/noise-graininess-roughness-sharpness.md §4.4(a)
+// / §5.2. `Oversampler4x` wraps a memoryless shaper at 4x the caller's
+// rate via a cascade of half-band FIR up/down-sampling stages. These
+// tests check the two properties the rest of the codebase leans on:
+// low-frequency content survives near-unity gain (so it is safe to
+// drop into an existing signal chain), and running a saturating
+// shaper at 4x measurably reduces energy that direct (1x) processing
+// aliases down to an inharmonic bin.
+
+/// A signal well inside the passband (1 kHz, far below the ~12 kHz
+/// half-band cutoff of the innermost stage) should come out the
+/// identity-shaped oversampler at close to unity gain. This is a
+/// sanity check on the FIR design itself (windowed-sinc, DC-
+/// renormalized) independent of the aliasing question the next test
+/// covers.
+#[test]
+fn oversampler_passes_low_frequency_content_near_unity_gain() {
+    let f0 = 1000.0_f32;
+    let amp = 0.7_f32;
+    let n = SR as usize; // 1 s — long enough for a precise DFT bin
+
+    let mut os = Oversampler4x::new(31);
+    let mut input = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = i as f32 / SR;
+        let x = (TAU * f0 * t).sin() * amp;
+        input.push(x);
+        out.push(os.process(x, |v| v));
+    }
+
+    // Discard the FIR warm-up region (a few filter lengths) before
+    // measuring — the startup transient is not part of the steady-
+    // state gain being checked here. Compare against `bin_magnitude`
+    // of the *input* itself (rather than the raw `amp` constant) so
+    // the test does not depend on `bin_magnitude`'s particular DFT
+    // normalization convention — only on the oversampler leaving the
+    // 1 kHz bin's magnitude unchanged relative to the input.
+    let steady_in = &input[2000..];
+    let steady_out = &out[2000..];
+    let mag_in = bin_magnitude(steady_in, f0, SR);
+    let mag_out = bin_magnitude(steady_out, f0, SR);
+    let ratio = mag_out / mag_in;
+    assert!(
+        ratio > 0.9 && ratio < 1.1,
+        "identity-shaped oversampler is not unity gain at 1 kHz: in={mag_in:.4} out={mag_out:.4} ratio={ratio:.4}"
+    );
+}
+
+/// The core W2 acceptance check: driving a saturating waveshaper hard
+/// enough to generate high-order harmonics, some of those harmonics
+/// sit above Nyquist and fold back as an *inharmonic* alias when the
+/// shaper runs directly at 48 kHz. Running the same shaper through
+/// `Oversampler4x` should leave much less energy at that alias bin.
+///
+/// Fundamental 5300 Hz; the 5th harmonic (26500 Hz) is above Nyquist
+/// (24000 Hz) and aliases to `48000 - 26500 = 21500 Hz`, which is not
+/// an integer multiple of 5300 Hz (21500 / 5300 ≈ 4.06) — so any
+/// energy measured there is alias, not legitimate harmonic content.
+#[test]
+fn oversampled_waveshaper_reduces_aliased_energy() {
+    let f0 = 5300.0_f32;
+    let amp = 6.0_f32; // large enough to drive `sat_drive=0.25` tanh into saturation
+    let sat_drive = 0.25_f32;
+    let n = SR as usize;
+    let alias_freq = SR - 5.0 * f0; // 21500 Hz
+
+    let shape = |v: f32| asymmetric_tanh(v * sat_drive, sat_drive) / sat_drive;
+
+    let mut direct = Vec::with_capacity(n);
+    let mut oversampled = Vec::with_capacity(n);
+    let mut os = Oversampler4x::new(31);
+    for i in 0..n {
+        let t = i as f32 / SR;
+        let x = (TAU * f0 * t).sin() * amp;
+        direct.push(shape(x));
+        oversampled.push(os.process(x, |v| asymmetric_tanh(v * sat_drive, sat_drive) / sat_drive));
+    }
+
+    let direct_alias = bin_magnitude(&direct, alias_freq, SR);
+    let os_alias = bin_magnitude(&oversampled, alias_freq, SR);
+
+    assert!(
+        direct_alias > 1e-4,
+        "test setup produced no measurable alias to begin with: direct_alias={direct_alias:.6}"
+    );
+    assert!(
+        os_alias < direct_alias * 0.5,
+        "oversampling did not meaningfully reduce aliased energy: direct={direct_alias:.6} os={os_alias:.6}"
+    );
+}
+
+/// Empirical group delay of the full 4x-oversampling cascade (2
+/// half-band interpolation stages + 2 half-band decimation stages),
+/// measured directly from an impulse response rather than derived
+/// analytically, since it is the number that matters for judging
+/// phase impact on the rest of the mix (W2 constraint in
+/// `noise-graininess-work-items.md`). With an identity shaper the
+/// output should be (to FIR-ripple precision) a scaled, delayed copy
+/// of a unit impulse; the sample index of the output peak is the
+/// group delay in samples.
+#[test]
+fn oversampler_group_delay_is_small_and_stable() {
+    let mut os = Oversampler4x::new(31);
+    let n = 256;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = if i == 0 { 1.0_f32 } else { 0.0_f32 };
+        out.push(os.process(x, |v| v));
+    }
+    let (peak_idx, &peak_val) = out
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+        .unwrap();
+    // Four cascaded 31-tap linear-phase half-band stages contribute a
+    // fixed, small number of samples of group delay — nowhere near
+    // the tens-of-ms territory that would need compensating against
+    // other signal paths. 40 samples (~0.83 ms at 48 kHz) is a loose
+    // upper bound that still clearly fails if a future change (e.g.
+    // a much longer FIR) silently reintroduces a large delay.
+    assert!(
+        peak_idx < 40,
+        "oversampler group delay is larger than expected: peak at sample {peak_idx} (value {peak_val:.4})"
+    );
+    assert!(
+        peak_val.abs() > 0.1,
+        "impulse response peak is unexpectedly small: {peak_val:.4}"
+    );
+}

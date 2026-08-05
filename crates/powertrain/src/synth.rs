@@ -11,8 +11,16 @@ use std::f32::consts::TAU;
 
 use crate::config::{IceConfig, MAX_CYLINDERS};
 use crate::dsp::{
-    asymmetric_tanh, AttackReleaseEnv, Biquad, FeedbackComb, PeakLimiter, PinkNoise, XorShift32,
+    asymmetric_tanh, AttackReleaseEnv, Biquad, FeedbackComb, Oversampler4x, PeakLimiter, PinkNoise,
+    XorShift32,
 };
+
+/// Tap count for each of the four half-band stages inside
+/// `waveshaper_os`. 31 taps gives ample stopband margin for a 4x
+/// oversampler at a modest CPU cost — see the W2 report in
+/// `docs/investigations/noise-graininess-work-items.md` for the
+/// measured per-sample cost.
+const WAVESHAPER_OS_TAPS: usize = 31;
 
 /// Pulse-train-driven ICE additive synthesizer with exhaust, intake,
 /// mechanical, and load-tracked combustion noise voices.
@@ -87,6 +95,40 @@ pub struct IceAdditiveSynth {
     /// the refactor. At WOT, α/β give a larger peak, which naturally
     /// lifts the output on throttle without extra tuning.
     pulse_norm: f32,
+
+    /// T3 §6.1 cached analytic peak of the pressure-release envelope
+    /// `E(φ) = (1 - exp(-α·φ))·exp(-β·φ)` for the *current*
+    /// load-interpolated (and possibly β-scaled) `(α, β)` pair.
+    /// Recomputed at control rate (`PULSE_FLOOR_CTRL_DIV`) inside
+    /// `tick()`, not per-sample — it costs a `ln` plus two `exp`.
+    /// Referencing the *current* pulse's own peak (rather than the
+    /// idle peak baked into `pulse_norm`) is what makes
+    /// `pulse_floor_max` mean "fraction of this pulse's own peak".
+    /// **The `m = (1-floor)/(1+floor)` modulation-depth model in
+    /// earlier revisions of this comment does not hold for this
+    /// architecture** — MOSQITO measurement
+    /// (`docs/investigations/engine-order-am-roughness-t3.md` §8)
+    /// found the floor *raises* roughness (2.9811 → 3.1905 asper at
+    /// cruise100) instead of lowering it, and the floor=1.0 decisive
+    /// test (envelope contributes nothing) gives the worst roughness
+    /// of any configuration measured (4.5067 asper). What `floor`
+    /// actually does: it blends a constant (`pulse_peak_cached`) into
+    /// `E(φ)`, but that constant only ever multiplies
+    /// `Σₖ aₖ·qᵏ·sin(k·φ_mod)`, whose harmonics are all phase-locked
+    /// to the same firing phase `φ`. That sum is itself a bandlimited
+    /// pulse train, so blending in more of `E`'s own peak does not add
+    /// an unmodulated carrier to dilute the modulation index — it adds
+    /// more phase-locked impulsive energy and raises RMS/level instead.
+    /// This field and the whole `use_roughness_pulse_floor` mechanism
+    /// are kept as a measured, reproducible A/B leg (default off); see
+    /// `use_roughness_pulse_floor` in `config.rs` for the numbers.
+    /// Initialised in `new()` to the idle-(α,β) peak so the very first
+    /// gated sample (before the first control-rate update) is already
+    /// sane.
+    pulse_peak_cached: f32,
+    /// Control-rate divider counter for `pulse_peak_cached`, mirrors
+    /// `modal_ctrl_tick` / `MODAL_HARMONIC_CTRL_DIV`.
+    pulse_floor_ctrl_tick: u32,
 
     pulse_burst_decay_coef: f32,
     pulse_burst_rng: XorShift32,
@@ -249,6 +291,19 @@ pub struct IceAdditiveSynth {
     /// runner pressure has a large DC offset (~1–3 atm gauge); the
     /// sound is in the AC oscillation around that DC.
     combustion_dc_hp: Biquad,
+
+    // ---- W2: waveshaper anti-aliasing (noise-graininess pass) ----
+    /// Shared 4x-oversampling wrapper for both `asymmetric_tanh` call
+    /// sites (`tick`'s continuous bus and `tick_combustion_direct`'s
+    /// `with_exhaust` path). Safe to share: the two call sites are
+    /// mutually exclusive per instance (`combustion_sim.is_some()`
+    /// is fixed at construction time and selects which `tick_*` body
+    /// runs), so only one of them ever drives this state. Only used
+    /// when `cfg.waveshaper_oversample_4x` is set — see that field's
+    /// doc comment and
+    /// `docs/investigations/noise-graininess-roughness-sharpness.md`
+    /// §4.4(a) / §5.2.
+    waveshaper_os: Oversampler4x,
 }
 
 // ---- Phase 7c internal constants ----
@@ -342,6 +397,14 @@ const RATE_WOBBLE_META_B_DEPTH: f32 = 0.15;
 /// changes are tracked smoothly, and amortises the RBJ coefficient
 /// recomputation cost across ~100 samples per biquad.
 const MODAL_HARMONIC_CTRL_DIV: u32 = 96;
+
+/// T3 §6.1 roughness-pulse-floor control rate. Recomputing
+/// `pulse_peak_cached` (a `ln` + two `exp`) every sample would be
+/// wasteful; at 48 kHz, 96 samples ≈ 500 Hz, matching
+/// `MODAL_HARMONIC_CTRL_DIV`'s reasoning — comfortably above the
+/// fastest plausible rpm slew, so `f_fire`-driven changes to `(α, β)`
+/// are tracked smoothly.
+const PULSE_FLOOR_CTRL_DIV: u32 = 96;
 
 /// Phase 11 combustion simulation rate  [Hz].
 /// engine-sim runs at 10 kHz; we match that.  At 48 kHz audio rate,
@@ -443,6 +506,14 @@ impl IceAdditiveSynth {
             * (-cfg.pulse_beta_idle * phi_peak_idle).exp();
         let pulse_norm = 2.0 / e_peak_idle.max(1e-4);
 
+        // T3 §6.1: seed the cached current-pulse peak with the idle
+        // peak already computed above, so the very first sample
+        // (before the first `PULSE_FLOOR_CTRL_DIV`-rate refresh in
+        // `tick()`) already has a sane value if the gate happens to
+        // be non-zero at start-up.
+        let pulse_peak_cached = e_peak_idle;
+        let pulse_floor_ctrl_tick: u32 = 0;
+
         // Per-sample decay coefficient for the per-firing combustion
         // pulse burst. Phase 7b replaced the per-cylinder firing
         // envelope with a closed-form pulse primitive, but the
@@ -519,7 +590,8 @@ impl IceAdditiveSynth {
 
         // ---- Phase 11: combustion simulation init ----
         let combustion_sim = if cfg.use_combustion_sim {
-            let engine_cfg = cfg.combustion_config
+            let engine_cfg = cfg
+                .combustion_config
                 .clone()
                 .unwrap_or_else(combustion::EngineConfig::i4_2l_na);
             let mut sim = combustion::EngineSim::new(&engine_cfg);
@@ -543,6 +615,8 @@ impl IceAdditiveSynth {
             cyl_amp_ar1_state: [0.0; MAX_CYLINDERS],
             half_phase: 0.0,
             pulse_norm,
+            pulse_peak_cached,
+            pulse_floor_ctrl_tick,
             pulse_burst_decay_coef,
             pulse_burst_rng: XorShift32::new(0x9A55_9A55),
             pulse_burst_bp,
@@ -594,6 +668,7 @@ impl IceAdditiveSynth {
             combustion_next: 0.0,
             combustion_last_out: 0.0,
             combustion_dc_hp: Biquad::highpass(10.0, 0.707, sample_rate),
+            waveshaper_os: Oversampler4x::new(WAVESHAPER_OS_TAPS),
         }
     }
 
@@ -780,10 +855,8 @@ impl IceAdditiveSynth {
                 // sin() argument small. Zero wobble rate simply
                 // freezes the phase so behaviour collapses to
                 // "static detune only".
-                let ctrl_dt =
-                    MODAL_HARMONIC_CTRL_DIV as f32 * self.inv_sample_rate;
-                self.modal_wobble_phase +=
-                    TAU * self.cfg.modal_harmonic_wobble_rate_hz * ctrl_dt;
+                let ctrl_dt = MODAL_HARMONIC_CTRL_DIV as f32 * self.inv_sample_rate;
+                self.modal_wobble_phase += TAU * self.cfg.modal_harmonic_wobble_rate_hz * ctrl_dt;
                 if self.modal_wobble_phase >= TAU {
                     self.modal_wobble_phase -= TAU;
                 }
@@ -874,17 +947,109 @@ impl IceAdditiveSynth {
         // harder onset (ν↓), brighter spectrum (λ↓).
         let alpha = self.cfg.pulse_alpha_idle
             + (self.cfg.pulse_alpha_wot - self.cfg.pulse_alpha_idle) * load;
-        let beta =
+        let beta_load_interp =
             self.cfg.pulse_beta_idle + (self.cfg.pulse_beta_wot - self.cfg.pulse_beta_idle) * load;
         let nu = self.cfg.pulse_nu_idle + (self.cfg.pulse_nu_wot - self.cfg.pulse_nu_idle) * load;
         let lambda = self.cfg.pulse_lambda_idle
             + (self.cfg.pulse_lambda_wot - self.cfg.pulse_lambda_idle) * load;
 
-        // Phase 7b: closed-form pressure-release envelope.
+        // ---- T3 §6.1/§6.2: rotation-rate-dependent roughness gate --
+        // Trapezoidal gate `w ∈ [0, 1]` over `f_fire` (already
+        // computed above, in Hz) — *not* over `load` or `rpm`
+        // directly, because roughness tracks the AM modulation
+        // *frequency*, which is `f_fire`. `w == 0` outside
+        // `[lo_start, hi_end]`, ramps linearly to `1` across
+        // `[lo_start, lo_full]`, holds `1` across `[lo_full, hi_full]`,
+        // and ramps back to `0` across `[hi_full, hi_end]`.
+        //
+        // Boundary requirement — do not relax `lo_start_hz` back to a
+        // round 40 Hz: at `f_fire = 40 Hz` (I4 @ 1200 rpm) and
+        // `f_fire = 30 Hz` (I4 @ 900 rpm) `w` MUST be exactly `0.0`,
+        // because `pressure_release_pulse_starts_at_zero_and_decays_by_end_of_cycle`
+        // (1200 rpm) and `phase9_output_clears_impulsive_crest_factor_floor`
+        // (900 rpm) both assert the legacy bit-identical envelope at
+        // those rpm. The default `lo_start_hz = 42.0` keeps both
+        // points inside the flat `w = 0` region below the ramp.
+        let w = if !self.cfg.use_roughness_pulse_floor {
+            0.0
+        } else {
+            let lo_start = self.cfg.pulse_floor_lo_start_hz;
+            let lo_full = self.cfg.pulse_floor_lo_full_hz;
+            let hi_full = self.cfg.pulse_floor_hi_full_hz;
+            let hi_end = self.cfg.pulse_floor_hi_end_hz;
+            if f_fire <= lo_start || f_fire >= hi_end {
+                0.0
+            } else if f_fire < lo_full {
+                // Guard the span against a misconfigured preset
+                // (lo_full <= lo_start) — fall back to `w = 0` rather
+                // than dividing by zero/negative and producing NaN.
+                let span = lo_full - lo_start;
+                if span <= 0.0 {
+                    0.0
+                } else {
+                    ((f_fire - lo_start) / span).clamp(0.0, 1.0)
+                }
+            } else if f_fire <= hi_full {
+                1.0
+            } else {
+                let span = hi_end - hi_full;
+                if span <= 0.0 {
+                    0.0
+                } else {
+                    ((hi_end - f_fire) / span).clamp(0.0, 1.0)
+                }
+            }
+        };
+
+        // T3 §6.2: soften the tail decay only where the gate is
+        // active. `w == 0` multiplies by exactly `1.0`, which is
+        // bit-exact for any finite `f32` — so the legacy rpm bands
+        // (idle, WOT) see a numerically identical `beta` to the
+        // pre-T3 expression.
+        let beta = beta_load_interp * (1.0 + (self.cfg.pulse_beta_rough_scale - 1.0) * w);
+
+        // T3 §6.1: control-rate refresh of `pulse_peak_cached`, the
+        // analytic peak `E(φ_peak)` of the *current* (α, β) pair
+        // (`φ_peak = ln(1 + α/β) / α`). Costed only while the gate is
+        // active (`w > 0`) — when `w == 0` (idle, WOT, or the toggle
+        // disabled) this whole block is skipped so the legacy path
+        // pays nothing extra. Mirrors the Phase 10 modal-bank
+        // control-rate pattern (`MODAL_HARMONIC_CTRL_DIV`).
+        if w > 0.0 {
+            self.pulse_floor_ctrl_tick = self.pulse_floor_ctrl_tick.wrapping_add(1);
+            if self.pulse_floor_ctrl_tick >= PULSE_FLOOR_CTRL_DIV {
+                self.pulse_floor_ctrl_tick = 0;
+                let phi_peak = (1.0 + alpha / beta.max(1e-6)).ln() / alpha.max(1e-6);
+                self.pulse_peak_cached =
+                    (1.0 - (-alpha * phi_peak).exp()) * (-beta * phi_peak).exp();
+            }
+        }
+
+        // Phase 7b: closed-form pressure-release envelope, T3 §6.1
+        // floor applied on top. `floor` is expressed as a fraction of
+        // `pulse_peak_cached` (the *current* pulse's own peak, not
+        // the idle peak baked into `pulse_norm`). When `floor == 0`
+        // (i.e. `w == 0`, which is the shipped default —
+        // `use_roughness_pulse_floor: false`) the expression collapses
+        // to exactly the legacy one — same operations, same operands,
+        // same float rounding. When `floor > 0` this does NOT lower
+        // the AM modulation depth the way `m = (1-floor)/(1+floor)`
+        // would suggest: `pulse_peak_cached` still only scales the
+        // same phase-locked harmonic stack below, so blending it in
+        // adds more impulsive energy at the firing phase rather than
+        // an unmodulated carrier. MOSQITO measurement confirmed this
+        // raises roughness instead of lowering it — see
+        // `docs/investigations/engine-order-am-roughness-t3.md` §8 and
+        // the doc comment on `pulse_peak_cached` above.
         // (Phase 11 combustion sim takes the early-return path above
         // and never reaches here.)
-        let e_phase =
-            (1.0 - (-alpha * phase).exp()) * (-beta * phase).exp() * self.pulse_norm;
+        let floor = self.cfg.pulse_floor_max * w;
+        let e_raw = (1.0 - (-alpha * phase).exp()) * (-beta * phase).exp();
+        let e_phase = if floor > 0.0 {
+            (e_raw * (1.0 - floor) + floor * self.pulse_peak_cached) * self.pulse_norm
+        } else {
+            e_raw * self.pulse_norm
+        };
 
         // Thermodynamic phase-bend: maps φ ∈ [0, 2π] onto itself
         // with a power-law curvature. `ν < 1` compresses the early
@@ -1228,7 +1393,18 @@ impl IceAdditiveSynth {
         let continuous_am = continuous_bus * am_gain;
         let sat_drive = self.cfg.waveshaper_asymmetry.max(0.0);
         let continuous_sat = if sat_drive > 1e-6 {
-            asymmetric_tanh(continuous_am * sat_drive, sat_drive) / sat_drive
+            // W2: optionally run the waveshaper at 4x to keep its
+            // harmonics from aliasing back down as inharmonic
+            // "digital grain" (§4.4(a) / §5.2 in the noise-graininess
+            // investigation). Off by default; toggled by
+            // `cfg.waveshaper_oversample_4x`.
+            if self.cfg.waveshaper_oversample_4x {
+                self.waveshaper_os.process(continuous_am, |v| {
+                    asymmetric_tanh(v * sat_drive, sat_drive) / sat_drive
+                })
+            } else {
+                asymmetric_tanh(continuous_am * sat_drive, sat_drive) / sat_drive
+            }
         } else {
             continuous_am
         };
@@ -1296,8 +1472,8 @@ impl IceAdditiveSynth {
 
         // ---- Linear interpolation to audio rate ----
         let t = self.combustion_phase as f32;
-        let pressure_interp = self.combustion_prev
-            + t * (self.combustion_next - self.combustion_prev);
+        let pressure_interp =
+            self.combustion_prev + t * (self.combustion_next - self.combustion_prev);
 
         // ---- DC removal (10 Hz HPF) ----
         // Raw exhaust runner pressure has a large DC offset (the mean
@@ -1319,8 +1495,8 @@ impl IceAdditiveSynth {
         let boosted = pressure_ac * 15.0;
         let derivative = boosted - self.combustion_last_out;
         self.combustion_last_out = boosted;
-        let direct_signal = boosted * (1.0 - COMBUSTION_DERIVATIVE_MIX)
-            + derivative * COMBUSTION_DERIVATIVE_MIX;
+        let direct_signal =
+            boosted * (1.0 - COMBUSTION_DERIVATIVE_MIX) + derivative * COMBUSTION_DERIVATIVE_MIX;
 
         // ---- Direct output (no exhaust comb / body resonators) ----
         //
@@ -1363,7 +1539,14 @@ impl IceAdditiveSynth {
         // "warmth" per Sound on Sound enhancers primer).
         let sat_drive = self.cfg.waveshaper_asymmetry.max(0.0);
         let with_warmth = if sat_drive > 1e-6 {
-            asymmetric_tanh(with_exhaust * sat_drive, sat_drive) / sat_drive
+            // W2: see the matching comment in `tick()` above.
+            if self.cfg.waveshaper_oversample_4x {
+                self.waveshaper_os.process(with_exhaust, |v| {
+                    asymmetric_tanh(v * sat_drive, sat_drive) / sat_drive
+                })
+            } else {
+                asymmetric_tanh(with_exhaust * sat_drive, sat_drive) / sat_drive
+            }
         } else {
             with_exhaust
         };
@@ -1390,8 +1573,7 @@ impl IceAdditiveSynth {
 
         let intake_pink = self.intake_pink.next();
         let intake_lp = self.intake_lpf.process(intake_pink);
-        let intake = intake_lp * 0.08 * (0.20 + 0.80 * rpm_norm.sqrt())
-            * (0.35 + 0.65 * load);
+        let intake = intake_lp * 0.08 * (0.20 + 0.80 * rpm_norm.sqrt()) * (0.35 + 0.65 * load);
 
         let mech_white = self.mech_rng.next_white();
         let mech_bp = self.mech_lpf.process(self.mech_hpf.process(mech_white));
@@ -1416,10 +1598,8 @@ impl IceAdditiveSynth {
         // engine + road + wind are summed — NOT on the engine alone.
         // Limiting a single source before the master mix makes it
         // shrink relative to unlimitered sources at high levels.
-        let mixed = with_warmth
-            + body_bank_out * self.cfg.body_bank_gain * 1.5
-            + sub_bass
-            + intake + mech;
+        let mixed =
+            with_warmth + body_bank_out * self.cfg.body_bank_gain * 1.5 + sub_bass + intake + mech;
         mixed * self.cfg.output_gain
     }
 }
