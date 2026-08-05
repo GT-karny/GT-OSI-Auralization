@@ -12,6 +12,7 @@ members = [
     "crates/wind",
     "crates/other-vehicles",
     "crates/psychoacoustics",
+    "crates/lfn",
     "crates/app",
 ]
 
