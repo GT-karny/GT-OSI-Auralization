@@ -65,11 +65,7 @@ impl EngineSim {
                     config.con_rod_length,
                     config.compression_ratio,
                 );
-                let mut cyl = CylinderSim::new(
-                    piston,
-                    config.fuel.clone(),
-                    config.valve_timing,
-                );
+                let mut cyl = CylinderSim::new(piston, config.fuel.clone(), config.valve_timing);
                 cyl.ignition_advance = config.ignition_advance;
                 cyl.intake_k_flow = config.intake_k_flow;
                 cyl.exhaust_k_flow = config.exhaust_k_flow;
@@ -84,11 +80,7 @@ impl EngineSim {
         let offsets = config.firing_offsets.clone();
 
         // Exhaust runner: warm, slightly above atmospheric
-        let exhaust_runner = GasSystem::new(
-            config.exhaust_runner_volume,
-            ATM * 1.05,
-            500.0,
-        );
+        let exhaust_runner = GasSystem::new(config.exhaust_runner_volume, ATM * 1.05, 500.0);
 
         // Intake: large volume at configured pressure/temperature
         let intake = GasSystem::new(1.0, config.intake_pressure, config.intake_temperature);
@@ -105,7 +97,7 @@ impl EngineSim {
             crank_angle: 0.0,
             n_cyl,
             running_peak: 10.0 * ATM, // initial guess
-            peak_tau_s: 2.0,         // ~2 second half-life
+            peak_tau_s: 2.0,          // ~2 second half-life
             rng_state: 0xDEAD_BEEF,
         }
     }
@@ -148,13 +140,7 @@ impl EngineSim {
             // For the first call, we need to set the cylinder's theta
             // to include its offset.
             let rand01 = self.next_rand01();
-            self.cylinders[i].step(
-                d_theta,
-                &self.intake,
-                &mut self.exhaust_runner,
-                rpm,
-                rand01,
-            );
+            self.cylinders[i].step(d_theta, &self.intake, &mut self.exhaust_runner, rpm, rand01);
 
             let gauge = self.cylinders[i].pressure() - ATM;
             result.cylinder_pressures[i] = gauge;

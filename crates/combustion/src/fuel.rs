@@ -21,7 +21,7 @@ impl Fuel {
     /// Standard gasoline (octane C8H16 approximation).
     pub fn gasoline() -> Self {
         Self {
-            energy_density: 43.5e6, // 43.5 MJ/kg
+            energy_density: 43.5e6,   // 43.5 MJ/kg
             molecular_mass: 112.0e-3, // 112 g/mol (C8H16)
             molecular_afr: 12.5,
             max_efficiency: 0.85,
@@ -110,8 +110,10 @@ mod tests {
         // Stoichiometric (ER = 1.0) at standard T and P
         let s_l = fuel.laminar_burning_velocity(298.0, 101_325.0, 1.0);
         // Literature value for isooctane at stoich/standard: ~0.33-0.38 m/s
-        assert!(s_l > 0.25 && s_l < 0.50,
-            "S_L at standard conditions = {s_l} m/s, expected 0.25-0.50");
+        assert!(
+            s_l > 0.25 && s_l < 0.50,
+            "S_L at standard conditions = {s_l} m/s, expected 0.25-0.50"
+        );
     }
 
     #[test]

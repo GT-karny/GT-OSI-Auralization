@@ -69,7 +69,8 @@ pub fn compressible_flow(
     // Non-dimensional mass flow parameter
     let flow_param = if p_ratio <= choked_limit {
         // Choked (sonic) flow — flow rate independent of downstream P
-        let choked_flow = (gamma * (2.0 / (gamma + 1.0)).powf((gamma + 1.0) / (gamma - 1.0))).sqrt();
+        let choked_flow =
+            (gamma * (2.0 / (gamma + 1.0)).powf((gamma + 1.0) / (gamma - 1.0))).sqrt();
         choked_flow
     } else if p_ratio < 1.0 {
         // Subsonic (unchoked) flow

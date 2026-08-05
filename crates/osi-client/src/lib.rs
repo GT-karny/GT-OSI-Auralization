@@ -25,9 +25,7 @@ pub use osi::server::ground_truth_service_client::GroundTruthServiceClient;
 pub use osi::server::host_vehicle_data_service_client::HostVehicleDataServiceClient;
 
 // Server re-exports (primarily for tests and future server-side experimentation).
-pub use osi::server::ground_truth_service_server::{
-    GroundTruthService, GroundTruthServiceServer,
-};
+pub use osi::server::ground_truth_service_server::{GroundTruthService, GroundTruthServiceServer};
 pub use osi::server::host_vehicle_data_service_server::{
     HostVehicleDataService, HostVehicleDataServiceServer,
 };

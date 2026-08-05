@@ -47,7 +47,6 @@ pub struct EngineConfig {
     pub redline_rpm: f64,
 
     // ---- VTEC / variable valve timing ----
-
     /// High-RPM valve timing (VTEC profile).  `None` = no variable
     /// valve timing (the engine uses `valve_timing` at all RPMs).
     pub vtec_timing: Option<ValveTiming>,
@@ -132,8 +131,8 @@ impl EngineConfig {
             // Intake: duration 210°, centre 116° ATDC
             // Open = TDC_overlap − (centre − duration/2) etc.
             // Simplified to practical angles:
-            intake_open: 345.0 * deg,   // 15° before TDC overlap
-            intake_close: 585.0 * deg,  // 45° after BDC intake
+            intake_open: 345.0 * deg,  // 15° before TDC overlap
+            intake_close: 585.0 * deg, // 45° after BDC intake
             // Exhaust: duration 190°, centre 116° ATDC
             exhaust_open: 255.0 * deg,  // 25° before BDC power
             exhaust_close: 375.0 * deg, // 15° after TDC overlap
@@ -142,8 +141,8 @@ impl EngineConfig {
         // VTEC cam: longer duration, more overlap
         let vtec_cam = ValveTiming {
             // Intake: duration 240°, centre 100° ATDC
-            intake_open: 330.0 * deg,   // 30° before TDC overlap
-            intake_close: 610.0 * deg,  // 70° after BDC intake
+            intake_open: 330.0 * deg,  // 30° before TDC overlap
+            intake_close: 610.0 * deg, // 70° after BDC intake
             // Exhaust: duration 232°, centre 100° ATDC
             exhaust_open: 234.0 * deg,  // 46° before BDC power
             exhaust_close: 386.0 * deg, // 26° after TDC overlap
@@ -194,12 +193,12 @@ impl EngineConfig {
         //   wire1=0/6, wire5=1/6, wire3=2/6, wire6=3/6, wire2=4/6, wire4=5/6
         // In crank angle (720° cycle / 6 = 120° between firings):
         let firing_offsets = vec![
-            0.0,                    // cyl 0 (wire1)
-            4.0 * 120.0 * deg,     // cyl 1 (wire2) = 480°
-            2.0 * 120.0 * deg,     // cyl 2 (wire3) = 240°
-            5.0 * 120.0 * deg,     // cyl 3 (wire4) = 600°
-            1.0 * 120.0 * deg,     // cyl 4 (wire5) = 120°
-            3.0 * 120.0 * deg,     // cyl 5 (wire6) = 360°
+            0.0,               // cyl 0 (wire1)
+            4.0 * 120.0 * deg, // cyl 1 (wire2) = 480°
+            2.0 * 120.0 * deg, // cyl 2 (wire3) = 240°
+            5.0 * 120.0 * deg, // cyl 3 (wire4) = 600°
+            1.0 * 120.0 * deg, // cyl 4 (wire5) = 120°
+            3.0 * 120.0 * deg, // cyl 5 (wire6) = 360°
         ];
 
         // Compression ratio: chamber_volume = 34cc

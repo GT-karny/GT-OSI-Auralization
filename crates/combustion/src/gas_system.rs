@@ -71,7 +71,7 @@ impl GasSystem {
     /// Create a gas system from initial conditions.
     pub fn new(volume: f64, pressure: f64, temperature: f64) -> Self {
         let dof = 5.0; // diatomic air default
-        // n = P × V / (R × T)
+                       // n = P × V / (R × T)
         let n_mol = (pressure * volume) / (R * temperature);
         // E_k = 0.5 × DoF × n × R × T
         let e_k = 0.5 * dof * n_mol * R * temperature;
@@ -86,7 +86,13 @@ impl GasSystem {
 
     /// Create from explicit state (for exhaust runner, atmosphere, etc.).
     pub fn from_state(e_k: f64, n_mol: f64, volume: f64, dof: f64, mix: GasMix) -> Self {
-        Self { e_k, n_mol, v: volume, dof, mix }
+        Self {
+            e_k,
+            n_mol,
+            v: volume,
+            dof,
+            mix,
+        }
     }
 
     // ---- State queries ----
@@ -345,18 +351,24 @@ mod tests {
         let o2_moles = gas.n_mol() * gas.mix().o2;
         let fuel_moles = o2_moles / 12.5;
         let _fuel_fraction = fuel_moles / (gas.n_mol() + fuel_moles);
-        gas.add_gas(fuel_moles, 300.0, &GasMix {
-            fuel: 1.0,
-            o2: 0.0,
-            n2: 0.0,
-            co2: 0.0,
-            h2o: 0.0,
-        });
+        gas.add_gas(
+            fuel_moles,
+            300.0,
+            &GasMix {
+                fuel: 1.0,
+                o2: 0.0,
+                n2: 0.0,
+                co2: 0.0,
+                h2o: 0.0,
+            },
+        );
         let burned = gas.react(fuel_moles * 2.0); // offer more than available
-        // Should burn approximately the fuel we added
+                                                  // Should burn approximately the fuel we added
         assert!(burned > 0.0, "no fuel burned");
-        assert!((burned - fuel_moles).abs() / fuel_moles < 0.01,
-            "burned={burned}, expected≈{fuel_moles}");
+        assert!(
+            (burned - fuel_moles).abs() / fuel_moles < 0.01,
+            "burned={burned}, expected≈{fuel_moles}"
+        );
     }
 
     #[test]

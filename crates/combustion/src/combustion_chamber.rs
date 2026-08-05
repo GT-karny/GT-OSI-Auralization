@@ -112,12 +112,8 @@ impl CombustionChamber {
         };
 
         // Turbulent flame speed
-        let flame_speed = fuel.turbulent_flame_speed(
-            gas_temperature,
-            gas_pressure,
-            er,
-            mean_piston_speed,
-        );
+        let flame_speed =
+            fuel.turbulent_flame_speed(gas_temperature, gas_pressure, er, mean_piston_speed);
 
         // Volume expansion ratio (piston moving during combustion)
         let expansion = if self.last_volume > 1e-12 {
@@ -197,15 +193,12 @@ mod tests {
         cc.ignite(0.0, 0.85, volume);
 
         let (energy, moles) = cc.step(
-            0.04,   // n_mol (typical)
-            800.0,  // temperature K
-            2e6,    // pressure Pa (20 bar, peak compression)
-            0.016,  // fuel fraction (~stoichiometric for gasoline in air)
-            &piston,
-            &fuel,
-            10.0,   // mean piston speed m/s
-            volume,
-            0.0001, // dt = 0.1 ms
+            0.04,  // n_mol (typical)
+            800.0, // temperature K
+            2e6,   // pressure Pa (20 bar, peak compression)
+            0.016, // fuel fraction (~stoichiometric for gasoline in air)
+            &piston, &fuel, 10.0, // mean piston speed m/s
+            volume, 0.0001, // dt = 0.1 ms
         );
         assert!(energy > 0.0, "should release energy: {energy}");
         assert!(moles > 0.0, "should burn fuel: {moles}");

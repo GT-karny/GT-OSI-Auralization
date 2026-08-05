@@ -213,10 +213,7 @@ mod tests {
         let v_max = p.cylinder_volume(PI);
         let v_min = p.cylinder_volume(0.0);
         let cr = v_max / v_min;
-        assert!(
-            (cr - 13.0).abs() < 0.05,
-            "CR = {cr}, expected 13.0"
-        );
+        assert!((cr - 13.0).abs() < 0.05, "CR = {cr}, expected 13.0");
     }
 
     #[test]

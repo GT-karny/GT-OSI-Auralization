@@ -7,8 +7,8 @@
 
 use osi_client::osi3::{GroundTruth, HostVehicleData, Timestamp};
 use osi_client::{
-    GroundTruthService, GroundTruthServiceClient, GroundTruthServiceServer,
-    HostVehicleDataService, HostVehicleDataServiceClient, HostVehicleDataServiceServer,
+    GroundTruthService, GroundTruthServiceClient, GroundTruthServiceServer, HostVehicleDataService,
+    HostVehicleDataServiceClient, HostVehicleDataServiceServer,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -130,7 +130,10 @@ async fn roundtrip_ground_truth_and_host_vehicle() -> anyhow::Result<()> {
             break;
         }
     }
-    assert_eq!(gt_count, CONSUMED_FRAMES, "GroundTruth frame count mismatch");
+    assert_eq!(
+        gt_count, CONSUMED_FRAMES,
+        "GroundTruth frame count mismatch"
+    );
 
     // HostVehicleData stream
     let mut hv_client = HostVehicleDataServiceClient::connect(endpoint).await?;
@@ -149,7 +152,10 @@ async fn roundtrip_ground_truth_and_host_vehicle() -> anyhow::Result<()> {
             break;
         }
     }
-    assert_eq!(hv_count, CONSUMED_FRAMES, "HostVehicleData frame count mismatch");
+    assert_eq!(
+        hv_count, CONSUMED_FRAMES,
+        "HostVehicleData frame count mismatch"
+    );
 
     Ok(())
 }

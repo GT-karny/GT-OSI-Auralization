@@ -33,20 +33,20 @@
 //! Designed to be called at a ~500 Hz control rate from the audio
 //! thread, with the output linearly interpolated to 48 kHz.
 
-mod gas_system;
-mod fuel;
-mod flow;
-mod piston;
 mod combustion_chamber;
+mod config;
 mod cylinder_sim;
 mod engine_sim;
-mod config;
+mod flow;
+mod fuel;
+mod gas_system;
+mod piston;
 
-pub use gas_system::GasSystem;
-pub use fuel::Fuel;
-pub use flow::compressible_flow;
-pub use piston::PistonGeometry;
 pub use combustion_chamber::CombustionChamber;
+pub use config::EngineConfig;
 pub use cylinder_sim::CylinderSim;
 pub use engine_sim::{EngineSim, SimStepResult};
-pub use config::EngineConfig;
+pub use flow::compressible_flow;
+pub use fuel::Fuel;
+pub use gas_system::GasSystem;
+pub use piston::PistonGeometry;

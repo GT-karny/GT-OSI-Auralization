@@ -36,10 +36,10 @@ impl ValveTiming {
     pub fn typical() -> Self {
         let deg = PI / 180.0;
         Self {
-            exhaust_open: 240.0 * deg,    // 240° ATDC (480° BTDC)
-            exhaust_close: 370.0 * deg,   // 370° ATDC (10° past TDC overlap)
-            intake_open: 350.0 * deg,     // 350° ATDC (10° before TDC overlap)
-            intake_close: 600.0 * deg,    // 600° ATDC (60° past BDC intake)
+            exhaust_open: 240.0 * deg,  // 240° ATDC (480° BTDC)
+            exhaust_close: 370.0 * deg, // 370° ATDC (10° past TDC overlap)
+            intake_open: 350.0 * deg,   // 350° ATDC (10° before TDC overlap)
+            intake_close: 600.0 * deg,  // 600° ATDC (60° past BDC intake)
         }
     }
 
@@ -141,7 +141,7 @@ impl CylinderSim {
             vtec_engagement_rpm: 5800.0,
             vtec_engaged: false,
             ignition_advance: 20.0 * PI / 180.0, // 20° BTDC default
-            theta: PI, // start at BDC
+            theta: PI,                           // start at BDC
             ignited_this_cycle: false,
             intake_k_flow: 2e-4,  // typical intake valve area coefficient
             exhaust_k_flow: 2e-4, // typical exhaust valve area coefficient
@@ -231,16 +231,13 @@ impl CylinderSim {
         if theta_in_cycle >= active_timing.intake_open
             && theta_in_cycle <= active_timing.intake_close
         {
-            let intake_flow = flow::compressible_flow(
-                intake_gas,
-                &self.gas,
-                self.intake_k_flow * flow_mult,
-                dt,
-            );
+            let intake_flow =
+                flow::compressible_flow(intake_gas, &self.gas, self.intake_k_flow * flow_mult, dt);
             // Apply: intake flows into cylinder
             if intake_flow.molar_flow_rate > 0.0 {
                 let dn = intake_flow.molar_flow_rate * dt;
-                self.gas.add_gas(dn, intake_gas.temperature(), intake_gas.mix());
+                self.gas
+                    .add_gas(dn, intake_gas.temperature(), intake_gas.mix());
             }
         }
 
