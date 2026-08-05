@@ -45,12 +45,80 @@
 //! noise, which was tried in an earlier Phase 10 iteration and
 //! rejected because it sounded like a surf recording.
 //!
+//! # Low-pass filter topology (W4)
+//!
+//! See `docs/investigations/noise-graininess-roughness-sharpness.md`
+//! §4.1/§5.4 for the full derivation. Summary of the two problems
+//! found there and how [`WindLpfMode`] addresses them:
+//!
+//! 1. **Coefficient approximation breakdown.** The original filter used
+//!    `alpha = (TAU * cutoff / sample_rate).min(1.0)`, i.e. treating the
+//!    one-pole leaky integrator as if it were a true analog RC section
+//!    sampled at an infinitely high rate. That only holds for
+//!    `cutoff << sample_rate`; at `cutoff_at_reference_hz = 6000.0` /
+//!    48 kHz the *actual* −3 dB point measured out at ≈15.5 kHz instead
+//!    of 6 kHz, and at `ratio >= 2.0` `alpha` clamps to `1.0`, which
+//!    disables the filter outright (the pink source passes through
+//!    unfiltered to 20 kHz). This is preserved as
+//!    [`WindLpfMode::LegacyApproxOnePole`] for A/B only — do not use it
+//!    for new presets.
+//! 2. **Slope too shallow.** Even with a correct cutoff, pink
+//!    (−3 dB/oct) + one-pole (−6 dB/oct) rolls off far more gently than
+//!    a real closed-window cabin, where glass/seal transmission loss
+//!    drops sharply above ~1 kHz.
+//!
+//! [`WindLpfMode::CorrectedOnePole`] fixes problem 1 alone: it is a
+//! properly pre-warped, bilinear-transformed one-pole (the RBJ
+//! Cookbook-style treatment of the analog prototype `H(s) = wc/(s+wc)`),
+//! whose digital −3 dB frequency equals the configured `cutoff` exactly
+//! for any `cutoff < sample_rate/2`. Same −6 dB/oct slope as before, but
+//! the effective cutoff now matches what the preset actually asks for.
+//!
+//! [`WindLpfMode::SteepButterworth`] (the default) fixes both: a 2-pole
+//! Butterworth biquad (`Q = 1/√2`, maximally flat passband, RBJ
+//! Cookbook / the same topology as `road::Biquad::lowpass`) at the same
+//! configured cutoff. −12 dB/oct past the corner instead of −6 dB/oct,
+//! while the −3 dB point itself is unchanged — this is the "brightness
+//! stays, spectral centroid drops" behaviour the investigation calls
+//! for: lowering the cutoff further would just make the voice sound
+//! muffled ("籠る"), which is explicitly not the goal.
+//!
+//! # Noise-source topology (W5): low-fluctuation noise instead of live pink
+//!
+//! See `docs/investigations/noise-graininess-roughness-sharpness.md` §2
+//! for the full argument; summary: `rng.next_white()` fed through *any*
+//! bandpass (including the Kellet pink filter bank above) produces an
+//! envelope whose modulation spectrum spans the entire occupied
+//! bandwidth, which necessarily overlaps the 15–300 Hz roughness band.
+//! Lowering the cutoff ([`WindLpfMode`]) only trades that away for a
+//! duller sound (§1.1) — it does not remove the roughness itself.
+//!
+//! [`WindNoiseMode::Lfn`] (the default) replaces the live
+//! `PinkNoise` generator with a table generated once at startup by the
+//! [`lfn`] crate using Pumplin's low-noise-noise / low-fluctuation-noise
+//! procedure (Pumplin 1985; Kohlrausch et al. 1997; Hall et al., JASA
+//! 2016) — same pink (−3 dB/oct) magnitude spectrum, minimized envelope
+//! fluctuation. [`WindNoiseMode::White`] reproduces the pre-W5 live
+//! Kellet-pink generator for A/B comparison. See [`pink_lfn_table`] for
+//! how the table's level is calibrated to match the live generator it
+//! replaces, and [`lfn::offset_for_seed`] for how the two wind sources
+//! avoid reading correlated slices of the one shared table.
+//!
 //! # Real-time contract
 //!
-//! Allocation happens only in [`WindNoiseSource::new`]. [`tick`] is
-//! a pure RT-safe hot path (no allocation, no locking, no syscalls).
+//! Allocation happens only in [`WindNoiseSource::new`] (and, on first
+//! use per sample rate, in the lazily-generated/cached LFN table itself
+//! — see [`pink_lfn_table`]). [`tick`] is a pure RT-safe hot path (no
+//! allocation, no locking, no syscalls): the `WindNoiseMode::Lfn` path
+//! is a plain array index plus a wrapping increment, no costlier than
+//! the six-tap Kellet filter it replaces. Filter coefficients are
+//! recomputed every sample from the speed-dependent cutoff (same as the
+//! original implementation did for `alpha`); this costs one `tan()` or
+//! `sin_cos()` call per sample, which is no worse than the per-sample
+//! `sin()` already used for the buffeting LFO below.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Tiny xorshift32 PRNG. Duplicated from the other synthesis crates
 /// pending a future `dsp-core` consolidation.
@@ -116,18 +184,235 @@ impl PinkNoise {
         self.b3 = 0.86650 * self.b3 + white * 0.3104856;
         self.b4 = 0.55000 * self.b4 + white * 0.5329522;
         self.b5 = -0.7616 * self.b5 - white * 0.0168980;
-        let pink = self.b0
-            + self.b1
-            + self.b2
-            + self.b3
-            + self.b4
-            + self.b5
-            + white * 0.5362;
+        let pink = self.b0 + self.b1 + self.b2 + self.b3 + self.b4 + self.b5 + white * 0.5362;
         // Kellet's filter output has roughly ±1.5 peak at unit
         // white input; scale back to roughly ±1 to match the rest
         // of the synth pipeline.
         pink * 0.11
     }
+}
+
+/// Which noise generator feeds the low-pass filter stage: the original
+/// live Kellet pink-noise generator, or a low-fluctuation-noise (LFN)
+/// table (W5). See the module-level "Noise-source topology (W5)"
+/// section above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindNoiseMode {
+    /// Pre-W5 behaviour: live [`PinkNoise`] (Kellet Voss filter over
+    /// `XorShift32::next_white`). Structurally carries roughness in the
+    /// 15–300 Hz band by construction (see module docs) — kept for A/B
+    /// only.
+    White,
+    /// W5 fix: a pre-generated low-fluctuation-noise table with the
+    /// same pink spectrum but minimized envelope fluctuation. Default.
+    #[default]
+    Lfn,
+}
+
+/// Duration (seconds) of the shared pink-LFN table generated by
+/// [`pink_lfn_table`]. Kept comfortably above
+/// [`lfn::MIN_RECOMMENDED_TABLE_DURATION_S`] (2 s) so the loop period
+/// isn't audible as a slow periodicity; see
+/// `docs/investigations/noise-graininess-roughness-sharpness.md` §5.1.
+const PINK_LFN_TABLE_DURATION_S: f32 = 4.0;
+
+/// Fixed seed for the pink-LFN table's Gaussian-noise draw. Must stay a
+/// literal constant (not derived from wall-clock time or any other
+/// non-reproducible source) so the table — and every measurement taken
+/// against it — is bit-reproducible across runs. This is unrelated to
+/// the per-*source* `seed` argument to [`WindNoiseSource::new`], which
+/// only selects a read offset into this table via
+/// [`lfn::offset_for_seed`].
+const PINK_LFN_SEED: u32 = 0x9157_9157; // arbitrary fixed constant ("WIND" leetspeak-ish, no special meaning).
+
+/// Number of samples used to calibrate the live [`PinkNoise`]
+/// generator's RMS level (see [`pink_lfn_table`]). One second at any
+/// plausible audio sample rate is more than enough for the RMS estimate
+/// to settle.
+const PINK_CALIBRATION_SECONDS: f32 = 1.0;
+const PINK_CALIBRATION_WARMUP_SAMPLES: usize = 4096;
+
+/// FFT length used to *measure* the live [`PinkNoise`] generator's
+/// magnitude spectrum (see [`pink_lfn_table`]'s "Spectrum calibration"
+/// docs). Does not need to match [`PINK_LFN_TABLE_DURATION_S`]'s much
+/// longer sample count — a smooth pink-noise-shaped curve is fully
+/// resolved by a few thousand bins (48 kHz / 8192 ≈ 5.9 Hz/bin here),
+/// and a shorter FFT keeps the Welch-averaging startup cost small.
+const PINK_TEMPLATE_LEN: usize = 8192;
+/// Number of non-overlapping blocks averaged into the empirical pink
+/// template. Higher reduces per-bin averaging noise at a roughly
+/// linear extra startup-time cost; 32 is a reasonable trade-off for a
+/// one-time cost (see the W5 work-item report for measured numbers).
+const PINK_TEMPLATE_PASSES: usize = 32;
+
+/// Cache entry list type for [`PINK_LFN_CACHE`]: `(sample_rate_bits,
+/// table)` pairs. Named to satisfy clippy's `type_complexity` lint and
+/// to give the shape a documentable name.
+type PinkLfnCacheEntries = Vec<(u32, Arc<[f32]>)>;
+
+/// Process-wide cache of generated pink-LFN tables, keyed by sample
+/// rate (as bits, since `f32` isn't `Eq`/`Hash`). A linear `Vec` is
+/// deliberate over a `HashMap` — in practice there is only ever one
+/// sample rate live per process, so a hash map would just add
+/// complexity for no benefit; this stays a small, easily-audited list.
+static PINK_LFN_CACHE: OnceLock<Mutex<PinkLfnCacheEntries>> = OnceLock::new();
+
+/// Return the shared pink-noise LFN table for `sample_rate`, generating
+/// and caching it on first use (see the module's "Real-time contract"
+/// docs — this allocates and runs several FFTs, but only once per
+/// distinct sample rate for the lifetime of the process; every
+/// subsequent [`WindNoiseSource::new`] at that sample rate just clones
+/// the `Arc`).
+///
+/// # Level and spectrum calibration
+///
+/// The target *spectrum* is measured directly from the live
+/// [`PinkNoise`] generator via
+/// [`lfn::empirical_magnitude_template`]/[`lfn::magnitude_lookup`],
+/// rather than an analytic `1/sqrt(f)` law. An earlier version of this
+/// function used [`lfn::pink_magnitude`] directly; see that function's
+/// doc comment for the full story of why a hand-derived analytic
+/// template is risky (short version: a naive low-frequency floor
+/// injected a large, spurious block of near-DC energy that collapsed
+/// the sharpness proxy by ~6x while barely moving roughness — exactly
+/// the "spectrum mismatch" failure mode
+/// `docs/investigations/noise-graininess-roughness-sharpness.md`'s W5
+/// acceptance criteria warn about). Measuring the template from the
+/// real generator's own output sidesteps that class of bug entirely.
+///
+/// The target *RMS level* is calibrated separately by running the live
+/// generator for [`PINK_CALIBRATION_SECONDS`] and measuring its settled
+/// RMS. Between the two, everything downstream of this call (the
+/// [`WindLpfMode`] filter, the Curle `U^3` amplitude law, the
+/// calibrated `level_at_reference` in [`WindNoiseConfig::compact_car`])
+/// keeps working on inputs of the same spectral shape and level it was
+/// tuned against.
+fn pink_lfn_table(sample_rate: f32) -> Arc<[f32]> {
+    let key = sample_rate.to_bits();
+    let cache = PINK_LFN_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let guard = cache.lock().expect("pink LFN cache mutex poisoned");
+        if let Some((_, table)) = guard.iter().find(|(k, _)| *k == key) {
+            return Arc::clone(table);
+        }
+    }
+
+    // Level calibration: settled RMS of the live generator this table
+    // replaces.
+    let mut calib = PinkNoise::new(0xCA71_B4A7);
+    for _ in 0..PINK_CALIBRATION_WARMUP_SAMPLES {
+        calib.next();
+    }
+    let calib_n = (sample_rate * PINK_CALIBRATION_SECONDS).max(1.0) as usize;
+    let calib_samples: Vec<f32> = (0..calib_n).map(|_| calib.next()).collect();
+    let target_rms = lfn::rms(&calib_samples);
+
+    // Spectrum calibration: Welch-averaged magnitude template measured
+    // directly from a second, independent live-generator instance (see
+    // the doc comment above for why this replaced an analytic law).
+    let mut spectrum_probe = PinkNoise::new(0x5BEC_7E0B);
+    let template = lfn::empirical_magnitude_template(
+        PINK_TEMPLATE_LEN,
+        PINK_CALIBRATION_WARMUP_SAMPLES,
+        PINK_TEMPLATE_PASSES,
+        || spectrum_probe.next(),
+    );
+    let magnitude_fn = lfn::magnitude_lookup(template, sample_rate);
+
+    let start = std::time::Instant::now();
+    let table = lfn::generate_table(
+        sample_rate,
+        PINK_LFN_TABLE_DURATION_S,
+        PINK_LFN_SEED,
+        magnitude_fn,
+        target_rms,
+    );
+    tracing::info!(
+        sample_rate,
+        duration_s = PINK_LFN_TABLE_DURATION_S,
+        table_len = table.len(),
+        template_len = PINK_TEMPLATE_LEN,
+        template_passes = PINK_TEMPLATE_PASSES,
+        target_rms,
+        gen_ms = start.elapsed().as_secs_f64() * 1000.0,
+        "generated pink low-fluctuation-noise table (W5)"
+    );
+
+    let mut guard = cache.lock().expect("pink LFN cache mutex poisoned");
+    // Another thread may have raced us here; prefer whichever entry is
+    // already present so repeated calls always return the same `Arc`.
+    if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(existing);
+    }
+    guard.push((key, Arc::clone(&table)));
+    table
+}
+
+/// Low-pass filter topology applied after the pink-noise generator.
+/// See the module-level "Low-pass filter topology (W4)" section for the
+/// rationale and literature basis for each variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindLpfMode {
+    /// Pre-W4 behaviour: `alpha = (TAU*cutoff/fs).min(1.0)`. Only
+    /// correct for `cutoff << fs`; kept solely so the old (broken)
+    /// behaviour can be reproduced for A/B comparison.
+    LegacyApproxOnePole,
+    /// Correctly pre-warped bilinear one-pole. Fixes the cutoff-error
+    /// bug but keeps the original −6 dB/oct slope.
+    CorrectedOnePole,
+    /// Corrected cutoff *and* a steeper −12 dB/oct slope (2-pole
+    /// Butterworth biquad, same corner frequency). Default.
+    #[default]
+    SteepButterworth,
+}
+
+/// Coefficients for [`one_pole_lowpass`]: `y[n] = b0*(x[n]+x[n-1]) +
+/// pole*y[n-1]`.
+///
+/// Derivation: bilinear-transform the analog one-pole prototype
+/// `H(s) = wc/(s+wc)` with the standard cookbook pre-warp
+/// `wc_digital = (2/T)*tan(pi*fc/fs)`. Writing `k = tan(pi*fc/fs)`:
+///
+/// ```text
+/// H(z) = [k/(1+k)] * (1 + z^-1) / (1 - [(1-k)/(1+k)] * z^-1)
+/// ```
+///
+/// This has an exact digital −3 dB point at `fc` for any
+/// `fc < sample_rate/2` (unlike the naive `alpha = TAU*fc/fs`
+/// approximation it replaces), and — like every bilinear-transformed
+/// lowpass, including the 2-pole RBJ biquad used elsewhere in this
+/// workspace — carries a zero at Nyquist (`z = -1`) as a natural
+/// consequence of the transform, not an error.
+#[inline]
+fn one_pole_lowpass_coeffs(cutoff_hz: f32, sample_rate: f32) -> (f32, f32) {
+    let fc = cutoff_hz.clamp(1.0, sample_rate * 0.49);
+    let k = (PI * fc / sample_rate).tan();
+    let b0 = k / (1.0 + k);
+    let pole = (1.0 - k) / (1.0 + k);
+    (b0, pole)
+}
+
+/// Coefficients for a 2-pole Butterworth lowpass biquad (`Q = 1/√2`,
+/// maximally flat passband), RBJ Audio-EQ-Cookbook formula — the same
+/// topology as `road::Biquad::lowpass` / `powertrain`'s biquads, just
+/// duplicated locally per this workspace's existing per-crate DSP
+/// convention (see the road crate's own note about this). Returns
+/// `(b0, b1, b2, a1, a2)` already normalized by `a0`.
+#[inline]
+fn butterworth_lowpass_coeffs(cutoff_hz: f32, sample_rate: f32) -> (f32, f32, f32, f32, f32) {
+    let fc = cutoff_hz.clamp(1.0, sample_rate * 0.49);
+    let w0 = TAU * fc / sample_rate;
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    // Butterworth Q = 1/sqrt(2) (maximally flat passband).
+    let alpha = sin_w0 / (2.0 * FRAC_1_SQRT_2);
+    let one_minus_cos = 1.0 - cos_w0;
+    let a0 = 1.0 + alpha;
+    let b0 = (one_minus_cos * 0.5) / a0;
+    let b1 = one_minus_cos / a0;
+    let b2 = (one_minus_cos * 0.5) / a0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha) / a0;
+    (b0, b1, b2, a1, a2)
 }
 
 /// Static configuration for a wind-noise source.
@@ -161,6 +446,15 @@ pub struct WindNoiseConfig {
     pub buffeting_depth: f32,
     /// Below this speed the source is fully silent.
     pub onset_speed_mps: f32,
+    /// Low-pass filter topology applied after the pink-noise
+    /// generator. See [`WindLpfMode`] and the module-level "Low-pass
+    /// filter topology (W4)" section. Defaults to
+    /// [`WindLpfMode::SteepButterworth`].
+    pub lpf_mode: WindLpfMode,
+    /// Which noise generator feeds the low-pass filter stage. See
+    /// [`WindNoiseMode`] and the module-level "Noise-source topology
+    /// (W5)" section. Defaults to [`WindNoiseMode::Lfn`].
+    pub noise_mode: WindNoiseMode,
 }
 
 impl WindNoiseConfig {
@@ -184,6 +478,17 @@ impl WindNoiseConfig {
             buffeting_hz: 18.0,
             buffeting_depth: 0.05,
             onset_speed_mps: 3.0,
+            // W4 (see module docs above): fixes the broken cutoff
+            // approximation and steepens the roll-off to −12 dB/oct
+            // without lowering the corner frequency. Use
+            // `WindLpfMode::LegacyApproxOnePole` to reproduce pre-W4
+            // behaviour for A/B comparison.
+            lpf_mode: WindLpfMode::SteepButterworth,
+            // W5 (see module docs above): replaces the live Kellet pink
+            // generator with a level- and spectrum-matched
+            // low-fluctuation-noise table. Use `WindNoiseMode::White`
+            // to reproduce pre-W5 behaviour for A/B comparison.
+            noise_mode: WindNoiseMode::Lfn,
         }
     }
 }
@@ -194,20 +499,57 @@ impl WindNoiseConfig {
 /// needing a full four-corner rig.
 pub struct WindNoiseSource {
     cfg: WindNoiseConfig,
+    sample_rate: f32,
     inv_sample_rate: f32,
 
+    // `WindNoiseMode::White` state — the live Kellet pink generator.
+    // Constructed unconditionally (it's cheap, a handful of `f32`
+    // state) even in `Lfn` mode so `tick` doesn't need an `Option`.
     pink: PinkNoise,
+    // `WindNoiseMode::Lfn` state — a shared, pre-generated table (see
+    // `pink_lfn_table`) plus this instance's independent read cursor.
+    // `None` when `cfg.noise_mode == WindNoiseMode::White`.
+    lfn_table: Option<Arc<[f32]>>,
+    lfn_pos: usize,
+    // `LegacyApproxOnePole` / `CorrectedOnePole` state.
     lpf_state: f32,
+    one_pole_x1: f32,
+    // `SteepButterworth` state (direct-form biquad).
+    bq_x1: f32,
+    bq_x2: f32,
+    bq_y1: f32,
+    bq_y2: f32,
     buffeting_phase: f32,
 }
 
 impl WindNoiseSource {
     pub fn new(cfg: WindNoiseConfig, sample_rate: f32, seed: u32) -> Self {
+        // W5: fetch (generating + caching on first use) the shared
+        // pink-LFN table and pick this instance's read offset via
+        // `lfn::offset_for_seed` so that e.g. the left/right A-pillar
+        // sources don't read correlated slices of the same table (see
+        // the module-level "Noise-source topology (W5)" docs).
+        let (lfn_table, lfn_pos) = match cfg.noise_mode {
+            WindNoiseMode::White => (None, 0),
+            WindNoiseMode::Lfn => {
+                let table = pink_lfn_table(sample_rate);
+                let pos = lfn::offset_for_seed(seed, table.len());
+                (Some(table), pos)
+            }
+        };
         Self {
             cfg,
+            sample_rate,
             inv_sample_rate: 1.0 / sample_rate,
             pink: PinkNoise::new(seed),
+            lfn_table,
+            lfn_pos,
             lpf_state: 0.0,
+            one_pole_x1: 0.0,
+            bq_x1: 0.0,
+            bq_x2: 0.0,
+            bq_y1: 0.0,
+            bq_y2: 0.0,
             buffeting_phase: 0.0,
         }
     }
@@ -231,16 +573,56 @@ impl WindNoiseSource {
         let ratio_clamped = ratio.clamp(0.0, 2.0);
 
         // Strouhal-proportional spectral brightening: the cutoff of
-        // a 1-pole LPF is interpolated linearly between the
-        // "rumble" and "full-bandwidth" values with `ratio_clamped`.
+        // the LPF is interpolated linearly between the "rumble" and
+        // "full-bandwidth" values with `ratio_clamped`.
         let cutoff = self.cfg.cutoff_at_zero_hz
             + (self.cfg.cutoff_at_reference_hz - self.cfg.cutoff_at_zero_hz) * ratio_clamped;
-        let alpha = (TAU * cutoff * self.inv_sample_rate).min(1.0);
 
-        // Pink noise source (Voss/Kellet) → dynamic LPF.
-        let pink = self.pink.next();
-        self.lpf_state += (pink - self.lpf_state) * alpha;
-        let shaped = self.lpf_state;
+        // Pink noise source → dynamic LPF. `noise_mode` (W5) selects
+        // between the live Kellet/Voss generator and a pre-generated
+        // low-fluctuation-noise table read (a plain indexed read plus
+        // wrapping increment — no costlier than the six-tap Kellet
+        // filter it replaces). Topology of the LPF stage itself is
+        // selected by `lpf_mode`; see the module-level "Low-pass filter
+        // topology (W4)" docs for why there are three.
+        let pink = match &self.lfn_table {
+            Some(table) => {
+                let sample = table[self.lfn_pos];
+                self.lfn_pos += 1;
+                if self.lfn_pos >= table.len() {
+                    self.lfn_pos = 0;
+                }
+                sample
+            }
+            None => self.pink.next(),
+        };
+        let shaped = match self.cfg.lpf_mode {
+            WindLpfMode::LegacyApproxOnePole => {
+                // Pre-W4 approximation: only valid for cutoff << fs.
+                // Kept for A/B; see module docs.
+                let alpha = (TAU * cutoff * self.inv_sample_rate).min(1.0);
+                self.lpf_state += (pink - self.lpf_state) * alpha;
+                self.lpf_state
+            }
+            WindLpfMode::CorrectedOnePole => {
+                let (b0, pole) = one_pole_lowpass_coeffs(cutoff, self.sample_rate);
+                let y = b0 * (pink + self.one_pole_x1) + pole * self.lpf_state;
+                self.one_pole_x1 = pink;
+                self.lpf_state = y;
+                y
+            }
+            WindLpfMode::SteepButterworth => {
+                let (b0, b1, b2, a1, a2) = butterworth_lowpass_coeffs(cutoff, self.sample_rate);
+                let y = b0 * pink + b1 * self.bq_x1 + b2 * self.bq_x2
+                    - a1 * self.bq_y1
+                    - a2 * self.bq_y2;
+                self.bq_x2 = self.bq_x1;
+                self.bq_x1 = pink;
+                self.bq_y2 = self.bq_y1;
+                self.bq_y1 = y;
+                y
+            }
+        };
 
         // Minor buffeting modulation — intentionally small so the
         // voice does not acquire the "open sunroof" character of
@@ -271,6 +653,171 @@ mod tests {
             acc += (*s as f64) * (*s as f64);
         }
         (acc / samples.len() as f64).sqrt()
+    }
+
+    /// Steady-state sine-wave gain of [`one_pole_lowpass_coeffs`] at
+    /// `test_hz`, measured as the ratio of settled output/input peak
+    /// amplitude. Used to verify the -3dB point lands exactly on the
+    /// configured `cutoff_hz` (W4 fix #1), unlike the legacy
+    /// `alpha = TAU*cutoff/fs` approximation it replaces.
+    fn one_pole_sine_gain(cutoff_hz: f32, test_hz: f32, sr: f32) -> f32 {
+        let (b0, pole) = one_pole_lowpass_coeffs(cutoff_hz, sr);
+        let mut x1 = 0.0_f32;
+        let mut y1 = 0.0_f32;
+        let total = (sr * 2.0) as usize;
+        let settle = total / 2;
+        let (mut max_in, mut max_out) = (0.0_f32, 0.0_f32);
+        for i in 0..total {
+            let t = i as f32 / sr;
+            let x = (TAU * test_hz * t).sin();
+            let y = b0 * (x + x1) + pole * y1;
+            x1 = x;
+            y1 = y;
+            if i > settle {
+                max_in = max_in.max(x.abs());
+                max_out = max_out.max(y.abs());
+            }
+        }
+        max_out / max_in.max(1e-9)
+    }
+
+    /// Same measurement as [`one_pole_sine_gain`] but for the 2-pole
+    /// Butterworth biquad ([`butterworth_lowpass_coeffs`]) used by
+    /// [`WindLpfMode::SteepButterworth`].
+    fn butterworth_sine_gain(cutoff_hz: f32, test_hz: f32, sr: f32) -> f32 {
+        let (b0, b1, b2, a1, a2) = butterworth_lowpass_coeffs(cutoff_hz, sr);
+        let (mut x1, mut x2, mut y1, mut y2) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let total = (sr * 2.0) as usize;
+        let settle = total / 2;
+        let (mut max_in, mut max_out) = (0.0_f32, 0.0_f32);
+        for i in 0..total {
+            let t = i as f32 / sr;
+            let x = (TAU * test_hz * t).sin();
+            let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1;
+            x1 = x;
+            y2 = y1;
+            y1 = y;
+            if i > settle {
+                max_in = max_in.max(x.abs());
+                max_out = max_out.max(y.abs());
+            }
+        }
+        max_out / max_in.max(1e-9)
+    }
+
+    /// Steady-state sine gain of the *legacy* (pre-W4) leaky
+    /// integrator, reproducing the exact expression that used to live
+    /// in `tick`. Used only to document the bug in
+    /// `legacy_alpha_approximation_misses_design_cutoff_near_nyquist`
+    /// below — do not use this topology for new presets.
+    fn legacy_sine_gain(cutoff_hz: f32, test_hz: f32, sr: f32) -> f32 {
+        let alpha = (TAU * cutoff_hz / sr).min(1.0);
+        let mut state = 0.0_f32;
+        let total = (sr * 2.0) as usize;
+        let settle = total / 2;
+        let (mut max_in, mut max_out) = (0.0_f32, 0.0_f32);
+        for i in 0..total {
+            let t = i as f32 / sr;
+            let x = (TAU * test_hz * t).sin();
+            state += (x - state) * alpha;
+            if i > settle {
+                max_in = max_in.max(x.abs());
+                max_out = max_out.max(state.abs());
+            }
+        }
+        max_out / max_in.max(1e-9)
+    }
+
+    /// W4 fix #1: [`one_pole_lowpass_coeffs`] must put the -3dB point
+    /// (gain = 1/sqrt(2) ≈ 0.7071) exactly at the design cutoff, for
+    /// cutoffs spanning the full `cutoff_at_zero_hz` ..
+    /// `cutoff_at_reference_hz` sweep used by [`WindNoiseConfig`],
+    /// including the `ratio >= 2.0` case (11700 Hz) where the legacy
+    /// approximation clamped to a no-op passthrough.
+    #[test]
+    fn corrected_one_pole_hits_exact_minus_3db_at_cutoff() {
+        for &cutoff in &[3150.0_f32, 6000.0, 11700.0] {
+            let gain = one_pole_sine_gain(cutoff, cutoff, SR);
+            assert!(
+                (gain - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.03,
+                "cutoff={cutoff}: expected gain~=0.7071 at the -3dB point, got {gain:.4}"
+            );
+        }
+    }
+
+    /// Same check for [`WindLpfMode::SteepButterworth`]'s biquad: the
+    /// -3dB point must stay pinned at the configured cutoff even though
+    /// the slope past it is steeper (this is the "brightness stays,
+    /// centroid drops" requirement from
+    /// docs/investigations/noise-graininess-roughness-sharpness.md §1.1
+    /// — lowering the cutoff itself would be the wrong fix).
+    #[test]
+    fn steep_butterworth_hits_exact_minus_3db_at_cutoff() {
+        for &cutoff in &[3150.0_f32, 6000.0, 11700.0] {
+            let gain = butterworth_sine_gain(cutoff, cutoff, SR);
+            assert!(
+                (gain - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.03,
+                "cutoff={cutoff}: expected gain~=0.7071 at the -3dB point, got {gain:.4}"
+            );
+        }
+    }
+
+    /// W4 fix #2: the Butterworth path must roll off distinctly faster
+    /// than the one-pole path above the (shared, unchanged) cutoff.
+    /// Two octaves above cutoff a -6dB/oct one-pole is down ~-12dB
+    /// (gain ~0.25) while a -12dB/oct 2-pole section is down ~-24dB
+    /// (gain ~0.063); we only assert the qualitative ordering plus a
+    /// generous quantitative floor to avoid a brittle test.
+    #[test]
+    fn steep_butterworth_rolls_off_faster_than_corrected_one_pole() {
+        // NOTE: deliberately not one of the preset cutoffs (3150 / 6000
+        // / 11700) — `6000 * 4 == 24000` is exactly Nyquist at 48kHz,
+        // where `sin(TAU*f*t)` samples to a degenerate all-zero signal
+        // (`sin(pi*i) == 0` for every integer `i`) and the measured
+        // gain ratio becomes numerical noise. 2000 Hz keeps every probe
+        // frequency comfortably below Nyquist.
+        let cutoff = 2000.0_f32;
+        let two_octaves_up = cutoff * 4.0;
+        let one_pole_gain = one_pole_sine_gain(cutoff, two_octaves_up, SR);
+        let butterworth_gain = butterworth_sine_gain(cutoff, two_octaves_up, SR);
+        assert!(
+            butterworth_gain < one_pole_gain * 0.6,
+            "expected the 2-pole path to attenuate distinctly more \
+             two octaves above cutoff: one_pole={one_pole_gain:.4} \
+             butterworth={butterworth_gain:.4}"
+        );
+    }
+
+    /// Documents the W4 bug report itself (see
+    /// docs/investigations/noise-graininess-roughness-sharpness.md
+    /// §4.1's measured table): at `cutoff_at_reference_hz = 6000.0` /
+    /// 48 kHz the legacy `alpha = (TAU*cutoff/fs).min(1.0)`
+    /// approximation's *actual* -3dB point is well above the design
+    /// value (the table cites ≈15.5 kHz), and at `ratio >= 2.0`
+    /// (`cutoff = 11700.0`) `alpha` clamps to `1.0` and the filter
+    /// becomes a complete passthrough (gain ~= 1.0 even at the design
+    /// cutoff). This test would fail against a *correct* one-pole —
+    /// that is the point.
+    #[test]
+    fn legacy_alpha_approximation_misses_design_cutoff_near_nyquist() {
+        // At the design cutoff itself the legacy filter is nowhere
+        // near -3dB (0.7071) — it barely attenuates at all.
+        let gain_at_cutoff = legacy_sine_gain(6000.0, 6000.0, SR);
+        assert!(
+            gain_at_cutoff > 0.85,
+            "expected the legacy approximation to under-attenuate at its \
+             own design cutoff (documenting the bug), got {gain_at_cutoff:.4}"
+        );
+
+        // At ratio >= 2.0 (cutoff = 11700 Hz) alpha clamps to 1.0, so
+        // the filter is a complete passthrough at any frequency.
+        let passthrough_gain = legacy_sine_gain(11700.0, 8000.0, SR);
+        assert!(
+            passthrough_gain > 0.99,
+            "expected the clamped legacy filter to be a full passthrough, \
+             got {passthrough_gain:.4}"
+        );
     }
 
     #[test]
@@ -337,5 +884,66 @@ mod tests {
             diff_sq += (da - db) * (da - db);
         }
         assert!(diff_sq > 0.01, "two seeds produced near-identical output");
+    }
+
+    /// W5 acceptance check at the `WindNoiseSource` level (in addition
+    /// to the `lfn` crate's own generator-level tests): swapping
+    /// `WindNoiseMode::White` for `WindNoiseMode::Lfn` through the full
+    /// pink → LPF chain should reduce roughness (the psychoacoustics
+    /// crate's 15–300 Hz-bandpassed envelope-RMS proxy — see
+    /// `docs/investigations/noise-graininess-roughness-sharpness.md`
+    /// §2/§5.1/§6) while leaving sharpness (spectral centroid) roughly
+    /// where it was, at a fixed speed/LPF mode so only the noise source
+    /// itself differs between the two runs.
+    ///
+    /// Uses `psychoacoustics::roughness_proxy`/`sharpness_proxy`
+    /// directly rather than this crate's own (broadband, not
+    /// 15–300 Hz-restricted) [`lfn::envelope_variance`] — measured
+    /// during W5 development, the *broadband* envelope-variance
+    /// comparison was too noisy at the full `WindNoiseSource` level to
+    /// reliably show the real, modest (a few percent) improvement this
+    /// algorithm gives specifically inside the roughness band (see the
+    /// `lfn` crate's own "A deviation from the literal pseudocode"
+    /// docs for why the improvement is modest to begin with), whereas
+    /// the properly-banded proxy — which is what the actual W5
+    /// acceptance criteria and
+    /// `crates/app/src/bin/psychoacoustics_test.rs` measurements use —
+    /// shows it consistently.
+    #[test]
+    fn lfn_mode_reduces_roughness_without_moving_sharpness_much() {
+        let mut white_cfg = WindNoiseConfig::compact_car();
+        white_cfg.noise_mode = WindNoiseMode::White;
+        let mut lfn_cfg = WindNoiseConfig::compact_car();
+        lfn_cfg.noise_mode = WindNoiseMode::Lfn;
+
+        let mut white_src = WindNoiseSource::new(white_cfg, SR, 0xF00D);
+        let mut lfn_src = WindNoiseSource::new(lfn_cfg, SR, 0xF00D);
+        // Warm up both filter chains.
+        for _ in 0..8192 {
+            white_src.tick(30.0);
+            lfn_src.tick(30.0);
+        }
+        let n = (SR * 3.0) as usize;
+        let white_buf: Vec<f32> = (0..n).map(|_| white_src.tick(30.0)).collect();
+        let lfn_buf: Vec<f32> = (0..n).map(|_| lfn_src.tick(30.0)).collect();
+
+        let r_white = psychoacoustics::roughness_proxy(&white_buf, SR);
+        let r_lfn = psychoacoustics::roughness_proxy(&lfn_buf, SR);
+        let s_white = psychoacoustics::sharpness_proxy(&white_buf, SR);
+        let s_lfn = psychoacoustics::sharpness_proxy(&lfn_buf, SR);
+
+        assert!(
+            r_lfn < r_white,
+            "expected WindNoiseMode::Lfn to reduce roughness relative to White: \
+             r_white={r_white} r_lfn={r_lfn}"
+        );
+        let s_rel_change = (s_lfn - s_white).abs() / s_white.max(1e-6);
+        assert!(
+            s_rel_change < 0.2,
+            "expected sharpness to stay roughly put (the W5 acceptance criterion — a \
+             sharpness collapse here would mean the LFN table's spectrum no longer \
+             matches the generator it replaces): s_white={s_white} s_lfn={s_lfn} \
+             rel_change={s_rel_change}"
+        );
     }
 }
