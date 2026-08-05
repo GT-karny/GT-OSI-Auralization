@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(export PATH=\"$PATH:/c/Users/Owner/.cargo/bin\")",
+      "Bash(cargo check:*)",
+      "Bash(cargo clippy:*)",
+      "Bash(cargo fmt:*)",
+      "Bash(cargo test:*)",
+      "Bash(/c/Users/Owner/.cargo/bin/cargo.exe check:*)",
+      "Bash(cargo --version)"
+    ]
+  }
+}
