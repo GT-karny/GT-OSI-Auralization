@@ -39,5 +39,11 @@ cargo build --release
 
 ## ライセンス
 
-- 本プロジェクト: TBD
+本プロジェクトは **MIT** または **Apache-2.0** のデュアルライセンス（利用者がどちらかを選択）。
+
+- [LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)
 - OSI (vendored): MPL-2.0 — [third_party/osi/LICENSE](third_party/osi/LICENSE)
+- 依存ライブラリを含む詳細な棚卸しは [docs/licenses.md](docs/licenses.md)
+
+明示的な別段の表明がない限り、本プロジェクトへ意図的に提出されたコントリビューションは、
+Apache-2.0 の定義に従い上記デュアルライセンスの下でライセンスされるものとします。

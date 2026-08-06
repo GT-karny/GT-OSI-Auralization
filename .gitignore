@@ -7,3 +7,14 @@ tmp/
 # MOSQITO analysis virtualenv (recreate with tools/psychoacoustics/requirements.txt)
 tools/psychoacoustics/.venv/
 __pycache__/
+
+# Claude Code per-machine settings (shared settings.json IS tracked)
+.claude/settings.local.json
+
+# NOTE: third_party/osi/osi3/*.proto are force-added (`git add -f`).
+# The vendored upstream third_party/osi/.gitignore excludes `osi3/` because
+# upstream generates that directory at build time; here it holds the vendored
+# v3.7.0 protos that crates/osi-client/build.rs needs. A negation pattern in
+# this file cannot override a .gitignore that sits deeper in the tree, so the
+# files are kept tracked explicitly. Re-run `git add -f third_party/osi/osi3/`
+# if the vendored snapshot is ever refreshed.

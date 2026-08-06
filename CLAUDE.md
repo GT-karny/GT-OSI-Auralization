@@ -20,7 +20,20 @@ No system `protoc` needed — `protoc-bin-vendored` supplies it automatically vi
 
 ## Architecture
 
-**Cargo workspace** with crates under `crates/`. Currently only `osi-client` exists (Phase 0). Planned crates: `scene`, `dsp-core`, `powertrain`, `cabin`, `spatializer`, `audio-engine`, `app`.
+**Cargo workspace** with crates under `crates/`: `osi-client`, `scene`, `powertrain`, `combustion`, `cabin`, `road`, `wind`, `other-vehicles`, `spatializer`, `audio-engine`, `lfn`, `psychoacoustics`, `app`. A shared `dsp-core` is still planned — biquads and PRNGs are currently duplicated across `powertrain`, `cabin`, `road` and `wind`.
+
+### Standard configuration
+
+**The reference sound is `--combustion --engine b18c5`** (physical combustion
+simulation, Honda B18C5 VTEC 1.8L I4). Tuning and measurement must target this
+configuration.
+
+This matters because `--combustion` takes a **different code path** —
+`IceAdditiveSynth::tick_combustion_direct` rather than `tick` — which has no
+harmonic stack and no per-firing pulse envelope, and which `main.rs` runs with
+the cabin filter bypassed. Work aimed at the additive path does not necessarily
+affect it; verify empirically rather than by reading code. See
+`docs/investigations/combustion-path-audit.md`.
 
 **Data flow** (target architecture):
 ```
