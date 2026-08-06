@@ -56,7 +56,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use powertrain::{IceAdditiveSynth, IceConfig};
+use powertrain::{HarmonicPhaseMode, IceAdditiveSynth, IceConfig};
 use psychoacoustics::crest::{a_weighted_signal, crest_report, CrestReport};
 
 /// Which voices/stages a sweep leg keeps. Every leg starts from the
@@ -114,9 +114,28 @@ impl Leg {
         }
     }
 
-    /// Apply the leg's ablation to a fresh shipped preset.
-    fn config(self) -> IceConfig {
+    /// Apply the leg's ablation to a fresh shipped preset, after
+    /// first applying the T3-c §9 Schroeder-phase A/B overrides. The
+    /// overrides go on *before* the ablation match below so a leg
+    /// like `harmonic-only` still zeroes `pulse_burst_mix` /
+    /// `injector_click_mix` even when the CLI raised them for §9.5
+    /// compensation — the leg's ablation is meant to isolate the bare
+    /// harmonic stack, and it should stay that way regardless of
+    /// which transient-mix values were passed in.
+    fn config(
+        self,
+        harmonic_phase_mode: HarmonicPhaseMode,
+        pulse_burst_mix: Option<f32>,
+        injector_click_mix: Option<f32>,
+    ) -> IceConfig {
         let mut cfg = IceConfig::i4_na();
+        cfg.harmonic_phase_mode = harmonic_phase_mode;
+        if let Some(v) = pulse_burst_mix {
+            cfg.pulse_burst_mix = v;
+        }
+        if let Some(v) = injector_click_mix {
+            cfg.injector_click_mix = v;
+        }
         // Raising the threshold this far is equivalent to bypassing
         // the limiter: the legacy (0-attack) path only ever touches a
         // sample when `|x| * gain > threshold`, and the bus never gets
@@ -153,6 +172,38 @@ impl Leg {
             }
         }
         cfg
+    }
+}
+
+/// T3-c (`docs/investigations/engine-order-am-roughness-t3.md` §9)
+/// CLI mirror of `powertrain::HarmonicPhaseMode`. `off` reproduces the
+/// pre-T3-c sine-phase harmonic stack bit-for-bit; the two Schroeder
+/// signs are physically flat but differ in the cochlear internal
+/// representation (§9.4), so both must be A/B'd.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HarmonicPhaseArg {
+    Off,
+    SchroederPos,
+    SchroederNeg,
+}
+
+impl From<HarmonicPhaseArg> for HarmonicPhaseMode {
+    fn from(v: HarmonicPhaseArg) -> Self {
+        match v {
+            HarmonicPhaseArg::Off => HarmonicPhaseMode::Off,
+            HarmonicPhaseArg::SchroederPos => HarmonicPhaseMode::SchroederPos,
+            HarmonicPhaseArg::SchroederNeg => HarmonicPhaseMode::SchroederNeg,
+        }
+    }
+}
+
+impl HarmonicPhaseArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            HarmonicPhaseArg::Off => "off",
+            HarmonicPhaseArg::SchroederPos => "schroeder-pos",
+            HarmonicPhaseArg::SchroederNeg => "schroeder-neg",
+        }
     }
 }
 
@@ -231,6 +282,25 @@ struct Args {
     /// cross-checked against a time-domain IEC 61672 filter.
     #[arg(long)]
     wav_dir: Option<PathBuf>,
+
+    /// T3-c (`docs/investigations/engine-order-am-roughness-t3.md`
+    /// §9) A/B: Schroeder-phase treatment of the harmonic stack,
+    /// applied to the base `IceConfig` before each `--legs` ablation.
+    /// `off` (default) reproduces the pre-T3-c sine-phase stack
+    /// bit-for-bit.
+    #[arg(long, value_enum, default_value_t = HarmonicPhaseArg::Off)]
+    harmonic_phase: HarmonicPhaseArg,
+
+    /// §9.5: overrides `IceConfig::pulse_burst_mix` on the base config
+    /// before ablation. `None` (default) leaves the preset's own
+    /// value untouched.
+    #[arg(long)]
+    pulse_burst_mix: Option<f32>,
+
+    /// §9.5: overrides `IceConfig::injector_click_mix` on the base
+    /// config before ablation. Same rationale as `--pulse-burst-mix`.
+    #[arg(long)]
+    injector_click_mix: Option<f32>,
 }
 
 /// One sweep point: `(leg, rpm, load)` plus both criteria in both
@@ -255,13 +325,17 @@ struct Row {
     /// `|x·gain| <= threshold` sample-by-sample), so read this on
     /// `no-limiter` / `harmonic-only`.
     over_threshold_percent: f32,
+    /// T3-c §9: `--harmonic-phase` token (`off` / `schroeder-pos` /
+    /// `schroeder-neg`), so a CSV that mixes rows from more than one
+    /// `--harmonic-phase` run is still self-describing.
+    harmonic_phase: &'static str,
 }
 
 const CSV_HEADER: &str = "leg,rpm,load,f_fire_hz,peak,rms,\
 cf_sus_db,cf_sus_dba,\
 cf_inst_med_db,cf_inst_p95_db,cf_inst_max_db,f15_pct,\
 cf_inst_med_dba,cf_inst_p95_dba,cf_inst_max_dba,f15_dba_pct,\
-pre_gain_peak,over_thresh_pct";
+pre_gain_peak,over_thresh_pct,harmonic_phase";
 
 impl Row {
     fn to_csv(&self) -> String {
@@ -270,7 +344,7 @@ impl Row {
              {sus:.3},{susa:.3},\
              {med:.3},{p95:.3},{max:.3},{f15:.2},\
              {meda:.3},{p95a:.3},{maxa:.3},{f15a:.2},\
-             {pgp:.4},{over:.3}",
+             {pgp:.4},{over:.3},{hp}",
             leg = self.leg,
             rpm = self.rpm,
             load = self.load,
@@ -289,6 +363,7 @@ impl Row {
             f15a = self.a_weighted.f15_percent,
             pgp = self.pre_gain_peak,
             over = self.over_threshold_percent,
+            hp = self.harmonic_phase,
         )
     }
 }
@@ -311,7 +386,11 @@ fn write_wav(path: &std::path::Path, mono: &[f32], sample_rate: f32) -> Result<(
 
 fn measure(args: &Args, leg: Leg, rpm: f32, load: f32) -> Result<Row> {
     let sr = args.sample_rate;
-    let cfg = leg.config();
+    let cfg = leg.config(
+        args.harmonic_phase.into(),
+        args.pulse_burst_mix,
+        args.injector_click_mix,
+    );
     let output_gain = cfg.output_gain;
     // Always compare against the *shipped* threshold, not the leg's
     // (which is 1e6 on the limiter-defeated legs) — the whole point of
@@ -367,6 +446,7 @@ fn measure(args: &Args, leg: Leg, rpm: f32, load: f32) -> Result<Row> {
         a_weighted,
         pre_gain_peak,
         over_threshold_percent: 100.0 * over as f32 / core.len() as f32,
+        harmonic_phase: args.harmonic_phase.as_str(),
     })
 }
 

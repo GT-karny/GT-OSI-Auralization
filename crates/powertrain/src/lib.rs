@@ -215,7 +215,7 @@ mod synth;
 #[cfg(test)]
 mod tests;
 
-pub use config::{IceConfig, PowertrainKind, MAX_CYLINDERS};
+pub use config::{HarmonicPhaseMode, IceConfig, PowertrainKind, MAX_CYLINDERS};
 pub use dsp::PeakLimiter;
 pub use dsp::{StereoPeakLimiter, DEFAULT_LIMITER_ATTACK_S};
 pub use synth::IceAdditiveSynth;

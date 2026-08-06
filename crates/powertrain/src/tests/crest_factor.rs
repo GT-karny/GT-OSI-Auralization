@@ -361,6 +361,170 @@ fn bare_harmonic_stack_crest_factor_is_flat_across_rpm() {
     );
 }
 
+/// T3-c (`docs/investigations/engine-order-am-roughness-t3.md` §9.5)
+/// compensating transient-mix overrides, applied alongside
+/// `HarmonicPhaseMode::SchroederNeg` in
+/// [`schroeder_pos_holds_the_crest_factor_curve_away_from_idle`].
+/// 2.5x the values `IceConfig::i4_na()` ships (0.22 / 0.14), picked
+/// by measurement: this is the smallest compensation that restores
+/// idle F15(A) to the `Off` baseline (§9.5.1's criterion) under
+/// `SchroederPos`. Measured 2026-08-06 at 800 rpm / WOT:
+/// 0.22/0.14 -> 67.5 %, 0.44/0.28 -> 87.9 %, **0.55/0.35 -> 94.3 %**,
+/// 0.88/0.56 -> 99.4 %, against an `Off` baseline of 91.7 %. Do not
+/// change these without re-running the test and reporting the new
+/// numbers — they are a measurement input, not a tuned-and-forgotten
+/// default.
+const T3C_PULSE_BURST_MIX: f32 = 0.55;
+const T3C_INJECTOR_CLICK_MIX: f32 = 0.35;
+
+/// Run the `RECORDED` grid against a T3-c Schroeder leg and return the
+/// regression lines. Only the REGRESSION (below-recorded) side is
+/// checked — the STALE (above-recorded) check does not apply, because
+/// `RECORDED` describes the `Off` leg's curve and a Schroeder leg
+/// *improving* on it is not a defect to flag.
+fn schroeder_leg_regressions(mode: HarmonicPhaseMode, burst: f32, click: f32) -> Vec<String> {
+    let mut cfg_base = IceConfig::i4_na();
+    cfg_base.harmonic_phase_mode = mode;
+    cfg_base.pulse_burst_mix = burst;
+    cfg_base.injector_click_mix = click;
+
+    let mut failures: Vec<String> = Vec::new();
+    for &(rpm, load, sus, sus_a, inst_med) in RECORDED {
+        let m = measure(cfg_base.clone(), rpm, load);
+        let checks = [
+            ("sustained_db", m.broadband.sustained_db, sus),
+            ("sustained_dba", m.a_weighted.sustained_db, sus_a),
+            (
+                "instantaneous_median_db",
+                m.broadband.instantaneous_median_db,
+                inst_med,
+            ),
+        ];
+        for (name, got, want) in checks {
+            if got < want - REGRESSION_MARGIN_DB {
+                failures.push(format!(
+                    "REGRESSION {mode:?} rpm={rpm:.0} load={load:.2} {name}: {got:.3} dB is \
+                     {:.3} dB below the recorded {want:.3} dB",
+                    want - got
+                ));
+            }
+        }
+    }
+    failures
+}
+
+#[test]
+fn schroeder_pos_holds_the_crest_factor_curve_away_from_idle() {
+    // T3-c's crest-factor acceptance check (§10), stated as what was
+    // actually measured rather than as what §9.5 predicted.
+    //
+    // `SchroederPos` is the sign that delivers T3-c's roughness win
+    // (§13) — §9.4's a-priori pick of `SchroederNeg` did not survive
+    // measurement, and neither did §9.5's premise that Schroeder phase
+    // would flatten the stack and *cost* impulsiveness. What it
+    // actually does is drop the stack's own output by ~7.6 dB, which
+    // moves the tonal/transient balance.
+    //
+    // With the §9.5 compensation at [`T3C_PULSE_BURST_MIX`] /
+    // [`T3C_INJECTOR_CLICK_MIX`] the curve holds at every point except
+    // idle, and there only on the *broadband* instantaneous median.
+    // Per §12.7 the literature criterion is A-weighted, and the
+    // A-weighted idle statistic is fully restored — that is the second
+    // half of this test, and it is the check §9.5.1 actually asks for
+    // ("verify idle F15(A) has not fallen").
+    let failures = schroeder_leg_regressions(
+        HarmonicPhaseMode::SchroederPos,
+        T3C_PULSE_BURST_MIX,
+        T3C_INJECTOR_CLICK_MIX,
+    );
+    let off_idle: Vec<&String> = failures.iter().filter(|f| !f.contains("rpm=800")).collect();
+    assert!(
+        off_idle.is_empty(),
+        "SchroederPos + §9.5 compensation must hold the §12 curve everywhere except idle, \
+         but it also regressed away from 800 rpm:\n  {}",
+        off_idle
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    );
+    assert!(
+        !failures.is_empty(),
+        "§13 records SchroederPos as still giving up broadband instantaneous crest factor \
+         at idle. If that is no longer true the §13 analysis and \
+         [`T3C_PULSE_BURST_MIX`] want revisiting."
+    );
+
+    // §9.5.1's stated criterion: idle impulsiveness, A-weighted, must
+    // not fall below the `Off` baseline. Compared within this test run
+    // rather than against a hard-coded percentage so the two legs
+    // always share buffer length and warm-up (§12.2: the sustained
+    // figure is a maximum statistic and drifts with buffer length).
+    let mut pos = IceConfig::i4_na();
+    pos.harmonic_phase_mode = HarmonicPhaseMode::SchroederPos;
+    pos.pulse_burst_mix = T3C_PULSE_BURST_MIX;
+    pos.injector_click_mix = T3C_INJECTOR_CLICK_MIX;
+    for &load in &[0.25_f32, WOT] {
+        let base = measure(IceConfig::i4_na(), 800.0, load);
+        let comp = measure(pos.clone(), 800.0, load);
+        assert!(
+            comp.a_weighted.f15_percent >= base.a_weighted.f15_percent,
+            "§9.5.1: at idle / load {load} the A-weighted F15 must not fall below the Off \
+             baseline once the §9.5 transient compensation is applied, but it went \
+             {:.2} % -> {:.2} %",
+            base.a_weighted.f15_percent,
+            comp.a_weighted.f15_percent
+        );
+    }
+}
+
+/// Not a test — prints the `SchroederNeg` leg's regressions. Kept
+/// separate because `SchroederNeg` is not a T3-c candidate: it moves
+/// roughness only 10-14 % (under the 15 % JND bar, §13) while
+/// regressing crest factor at 18 of 48 grid checks, so there is
+/// nothing to gate, only something to record.
+#[test]
+#[ignore = "measurement helper: prints the SchroederNeg regressions, asserts nothing"]
+fn print_schroeder_neg_crest_factor_regressions() {
+    let failures = schroeder_leg_regressions(
+        HarmonicPhaseMode::SchroederNeg,
+        T3C_PULSE_BURST_MIX,
+        T3C_INJECTOR_CLICK_MIX,
+    );
+    println!("SchroederNeg: {} regressions of 48 checks", failures.len());
+    for line in &failures {
+        println!("  {line}");
+    }
+}
+
+/// Not a test — sweeps the §9.5 transient-mix compensation to show
+/// whether *any* setting recovers the crest factor the Schroeder legs
+/// give up. Reports the worst regression per (mode, burst, click).
+#[test]
+#[ignore = "measurement helper: sweeps T3-c transient compensation, asserts nothing"]
+fn print_schroeder_transient_compensation_sweep() {
+    for mode in [
+        HarmonicPhaseMode::SchroederPos,
+        HarmonicPhaseMode::SchroederNeg,
+    ] {
+        for &(burst, click) in &[
+            (0.22_f32, 0.14_f32),
+            (0.33, 0.21),
+            (0.44, 0.28),
+            (0.66, 0.42),
+        ] {
+            let f = schroeder_leg_regressions(mode, burst, click);
+            println!(
+                "{mode:?} burst={burst:.2} click={click:.2}: {} regressions of 48 checks",
+                f.len()
+            );
+            for line in f.iter().take(3) {
+                println!("    {line}");
+            }
+        }
+    }
+}
+
 /// Not a test — the re-recording helper for [`RECORDED`]. Run with
 /// `cargo test -p powertrain crest_factor -- --ignored --nocapture`
 /// and paste the printed rows back into the table.

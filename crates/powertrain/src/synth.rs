@@ -9,7 +9,7 @@
 
 use std::f32::consts::TAU;
 
-use crate::config::{IceConfig, MAX_CYLINDERS};
+use crate::config::{HarmonicPhaseMode, IceConfig, MAX_CYLINDERS};
 use crate::dsp::{
     asymmetric_tanh, AttackReleaseEnv, Biquad, FeedbackComb, Oversampler4x, PeakLimiter, PinkNoise,
     XorShift32,
@@ -129,6 +129,16 @@ pub struct IceAdditiveSynth {
     /// Control-rate divider counter for `pulse_peak_cached`, mirrors
     /// `modal_ctrl_tick` / `MODAL_HARMONIC_CTRL_DIV`.
     pulse_floor_ctrl_tick: u32,
+
+    /// T3-c (`docs/investigations/engine-order-am-roughness-t3.md`
+    /// §9): precomputed Schroeder phase offsets θ_k, one per entry of
+    /// `cfg.harmonic_amplitudes`. **Empty** when
+    /// `harmonic_phase_mode == Off`, which is what the hot loop
+    /// branches on — an empty vec makes the legacy arm bit-exact
+    /// rather than merely numerically equal (adding `+ 0.0` inside
+    /// the sine argument would still be a different float
+    /// expression).
+    harmonic_phase_offsets: Vec<f32>,
 
     pulse_burst_decay_coef: f32,
     pulse_burst_rng: XorShift32,
@@ -416,6 +426,84 @@ const COMBUSTION_SIM_RATE: f64 = 10_000.0;
 /// adds high-frequency "crack" and "edge" that raw pressure lacks.
 const COMBUSTION_DERIVATIVE_MIX: f32 = 0.15;
 
+/// T3-c (`docs/investigations/engine-order-am-roughness-t3.md` §9.3):
+/// precompute the Schroeder-phase offset θ_k for each entry of
+/// `cfg.harmonic_amplitudes`. Called once from
+/// [`IceAdditiveSynth::new`] — never from `tick()` — so the RT
+/// guarantee falls straight out of the call site rather than needing
+/// anything clever inside this function.
+///
+/// Returns an empty `Vec` when `cfg.harmonic_phase_mode ==
+/// HarmonicPhaseMode::Off`; the hot loop in `tick()` branches on that
+/// emptiness (not on the mode enum directly), which is what keeps the
+/// `Off` path bit-exact with the pre-T3-c expression.
+pub(crate) fn schroeder_phase_offsets(cfg: &IceConfig) -> Vec<f32> {
+    let c = match cfg.harmonic_phase_mode {
+        HarmonicPhaseMode::Off => return Vec::new(),
+        HarmonicPhaseMode::SchroederPos => 1.0_f32,
+        HarmonicPhaseMode::SchroederNeg => -1.0_f32,
+    };
+
+    let n = cfg.harmonic_amplitudes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // The hot loop's per-tick `q = exp(-0.5 * lambda)` is
+    // load-dependent (`lambda` interpolates `pulse_lambda_idle` ->
+    // `pulse_lambda_wot`), so a per-tick θ_k would have to track that
+    // drift. θ_k is instead computed once, here, from the *mid-load*
+    // reference `lambda_ref` — deliberately, not as an approximation
+    // we forgot to improve: a constant θ_k array is what makes this
+    // RT-safe in the first place (§9.3), and the residual drift this
+    // reference leaves behind is small. For the shipped preset,
+    // `q_ref` moves only ~0.88..0.90 across the full idle -> WOT
+    // range, so recomputing per tick would buy negligible phase
+    // accuracy at the cost of the RT guarantee.
+    let lambda_ref = 0.5 * (cfg.pulse_lambda_idle + cfg.pulse_lambda_wot);
+    let q_ref = (-0.5 * lambda_ref).exp();
+
+    // Effective per-harmonic amplitude A_k = a_k * q_ref^k for k = i+1,
+    // via the same running-product idiom the hot loop uses for q^k.
+    let mut amps = Vec::with_capacity(n);
+    let mut damp = q_ref;
+    for &a in &cfg.harmonic_amplitudes {
+        amps.push(a * damp);
+        damp *= q_ref;
+    }
+
+    // Normalized power p_i = A_i^2 / Σ_j A_j^2. A zero or non-finite
+    // denominator only happens for a degenerate config (e.g. every
+    // harmonic amplitude zero); fall back to the `Off` empty vec
+    // rather than propagate a NaN — a silent all-zero θ is fine here,
+    // there is no musically meaningful stack to decorrelate anyway.
+    let power_sum: f32 = amps.iter().map(|a| a * a).sum();
+    if !power_sum.is_finite() || power_sum <= 0.0 {
+        return Vec::new();
+    }
+    let p: Vec<f32> = amps.iter().map(|a| (a * a) / power_sum).collect();
+
+    // §9.3 generalized Schroeder phase, θ_1 = 0:
+    //   θ_k = θ_1 - C·2π·Σ_{i=1}^{k-1} (k-i)·p_i
+    // Accumulated in O(N) rather than the O(N²) double sum via the
+    // prefix-sum identity S_{k+1} = S_k + P_k, where S_k is the inner
+    // sum above and P_k = Σ_{i=1}^{k} p_i:
+    //   S_{k+1} = Σ_{i=1}^{k} (k+1-i)·p_i
+    //           = Σ_{i=1}^{k-1} (k-i)·p_i + Σ_{i=1}^{k-1} p_i + p_k
+    //           = S_k + P_k
+    // Verified against the equal-amplitude closed form in
+    // `schroeder_offsets_match_the_closed_form_for_equal_amplitudes`.
+    let mut offsets = Vec::with_capacity(n);
+    let mut s = 0.0_f32; // S_k, starts at S_1 = 0 (empty sum).
+    let mut pfx = 0.0_f32; // Running prefix sum of p, P_{k-1}.
+    for &p_k in &p {
+        offsets.push((-c * TAU * s).rem_euclid(TAU));
+        pfx += p_k;
+        s += pfx;
+    }
+    offsets
+}
+
 impl IceAdditiveSynth {
     pub fn new(cfg: IceConfig, sample_rate: f32) -> Self {
         let delay_samples =
@@ -555,6 +643,12 @@ impl IceAdditiveSynth {
         // not divide-by-zero in the modulo.
         let crackle_divisor = ((sample_rate / cfg.crackle_rate_hz.max(0.1)) as u32).max(1);
 
+        // T3-c §9: precompute the Schroeder-phase offset array once,
+        // here, before `cfg` moves into `Self` below. Empty when
+        // `cfg.harmonic_phase_mode == HarmonicPhaseMode::Off` — see
+        // `schroeder_phase_offsets`'s doc comment.
+        let harmonic_phase_offsets = schroeder_phase_offsets(&cfg);
+
         let n_cyl = (cfg.cylinders as usize).clamp(1, MAX_CYLINDERS);
 
         // Draw persistent cylinder-to-cylinder amplitude biases from a
@@ -617,6 +711,7 @@ impl IceAdditiveSynth {
             pulse_norm,
             pulse_peak_cached,
             pulse_floor_ctrl_tick,
+            harmonic_phase_offsets,
             pulse_burst_decay_coef,
             pulse_burst_rng: XorShift32::new(0x9A55_9A55),
             pulse_burst_bp,
@@ -1138,12 +1233,54 @@ impl IceAdditiveSynth {
             // Sum of sin(k·φ_mod) at integer harmonics of f_fire,
             // spectrally tilted by `q^k`, then gated by the
             // pressure-release pulse envelope `e_phase`.
+            //
+            // T3-c (`docs/investigations/engine-order-am-roughness-t3.md`
+            // §9): when `harmonic_phase_mode != Off`,
+            // `self.harmonic_phase_offsets` holds a precomputed
+            // constant θ_k per harmonic and the sine argument becomes
+            // `k·φ_mod + θ_k` instead of `k·φ_mod`. Every `k` here is
+            // an integer, so `sin(k·(φ_mod + 2π) + θ_k) =
+            // sin(k·φ_mod + θ_k)` — the phase-shifted complex is still
+            // exactly periodic in the firing cycle, so θ_k introduces
+            // no discontinuity at the wrap even before the envelope
+            // `e_phase` gates it. This does *not* touch the half-order
+            // sub-integer stack below (§9.6 puts explicit half-order
+            // phase control out of scope for T3-c) or the
+            // `use_modal_harmonic_bank` branch above, which has no
+            // phase-locked sine sum to decorrelate in the first place.
+            //
+            // Branching on `is_empty()` rather than on the mode enum
+            // is what keeps the `Off` path — `harmonic_phase_offsets`
+            // is constructed empty by `schroeder_phase_offsets` in
+            // that mode — the character-identical pre-T3-c expression:
+            // bit-exact, not just numerically equal to a `+ 0.0` that
+            // was never written.
             let mut harmonic_damp = q;
             let mut legacy_sum = 0.0_f32;
-            for (i, &amp) in self.cfg.harmonic_amplitudes.iter().enumerate() {
-                let k = (i + 1) as f32;
-                legacy_sum += amp * harmonic_damp * (phi_mod * k).sin();
-                harmonic_damp *= q;
+            if self.harmonic_phase_offsets.is_empty() {
+                for (i, &amp) in self.cfg.harmonic_amplitudes.iter().enumerate() {
+                    let k = (i + 1) as f32;
+                    legacy_sum += amp * harmonic_damp * (phi_mod * k).sin();
+                    harmonic_damp *= q;
+                }
+            } else {
+                // `zip` truncates to the shorter iterator, which is a
+                // safe (silently-degraded) fallback if
+                // `cfg.harmonic_amplitudes` were ever mutated to a
+                // different length after construction —
+                // `harmonic_phase_offsets` is sized once from the
+                // config `new()` saw.
+                for (i, (&amp, &theta)) in self
+                    .cfg
+                    .harmonic_amplitudes
+                    .iter()
+                    .zip(self.harmonic_phase_offsets.iter())
+                    .enumerate()
+                {
+                    let k = (i + 1) as f32;
+                    legacy_sum += amp * harmonic_damp * (phi_mod * k + theta).sin();
+                    harmonic_damp *= q;
+                }
             }
 
             // Sub-integer orders — (2*i + 1)/2 × f_fire. Same

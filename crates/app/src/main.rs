@@ -23,7 +23,9 @@ use cabin::{CabinConfig, CabinFilter};
 use clap::Parser;
 use osi_client::{osi3, GroundTruthServiceClient, HostVehicleDataServiceClient};
 use other_vehicles::{SharedVehicleParams, VehiclePool};
-use powertrain::{IceAdditiveSynth, IceConfig, StereoPeakLimiter, DEFAULT_LIMITER_ATTACK_S};
+use powertrain::{
+    HarmonicPhaseMode, IceAdditiveSynth, IceConfig, StereoPeakLimiter, DEFAULT_LIMITER_ATTACK_S,
+};
 use road::{RoadNoiseConfig, RoadNoiseMode, RoadNoiseSource, WheelRole};
 use scene::SceneState;
 use spatializer::{NullSpatializer, SourcePosition, Spatializer, SyntheticBinauralHrtf};
@@ -308,6 +310,29 @@ struct Args {
     #[arg(long, default_value_t = 0.6)]
     pulse_beta_rough_scale: f32,
 
+    /// T3-c (`docs/investigations/engine-order-am-roughness-t3.md`
+    /// §9) A/B: Schroeder-phase treatment of the harmonic stack.
+    ///   "off"           — pre-T3-c sine-phase stack, bit-identical (default)
+    ///   "schroeder-pos" — positive Schroeder phase (§9.3, C = +1)
+    ///   "schroeder-neg" — negative Schroeder phase (§9.3, C = -1)
+    /// Both Schroeder signs are physically flat-envelope but differ in
+    /// the cochlear internal representation (§9.4) — measure both.
+    #[arg(long, default_value = "off")]
+    harmonic_phase: String,
+
+    /// §9.5: overrides `IceConfig::pulse_burst_mix`. Flattening the
+    /// harmonic stack's own impulsiveness (via `--harmonic-phase`)
+    /// means the "burst" transient voices need to carry more of the
+    /// crest-factor budget to compensate. Unset (default) leaves the
+    /// preset's own value untouched.
+    #[arg(long)]
+    pulse_burst_mix: Option<f32>,
+
+    /// §9.5: overrides `IceConfig::injector_click_mix`. Same
+    /// rationale as `--pulse-burst-mix`.
+    #[arg(long)]
+    injector_click_mix: Option<f32>,
+
     /// T3 §6.3: overrides `CabinConfig::reverb_wet` for the engine's
     /// cabin FDN filter. The `CabinConfig::compact_car()` preset
     /// default is 0.30; T3 §6.3 raises this to fill the inter-firing
@@ -360,6 +385,9 @@ impl AudioBridge {
         pulse_floor: bool,
         pulse_floor_max: f32,
         pulse_beta_rough_scale: f32,
+        harmonic_phase_mode: HarmonicPhaseMode,
+        pulse_burst_mix: Option<f32>,
+        injector_click_mix: Option<f32>,
         cabin_wet: f32,
     ) -> Result<Self> {
         let rpm_slot = Arc::new(AtomicU32::new(idle_rpm.to_bits()));
@@ -402,6 +430,16 @@ impl AudioBridge {
             }
             ice_cfg.pulse_floor_max = pulse_floor_max.clamp(0.0, 1.0);
             ice_cfg.pulse_beta_rough_scale = pulse_beta_rough_scale.clamp(0.05, 1.0);
+            // T3-c §9: Schroeder-phase A/B, off by default (matches
+            // `IceConfig::i4_na()`). The §9.5 compensating transient
+            // mixes only take effect when explicitly passed.
+            ice_cfg.harmonic_phase_mode = harmonic_phase_mode;
+            if let Some(v) = pulse_burst_mix {
+                ice_cfg.pulse_burst_mix = v;
+            }
+            if let Some(v) = injector_click_mix {
+                ice_cfg.injector_click_mix = v;
+            }
             if let Some(ref ecfg) = combustion_config {
                 ice_cfg.combustion_config = Some(ecfg.clone());
                 ice_cfg.cylinders = ecfg.n_cylinders;
@@ -652,6 +690,14 @@ async fn main() -> Result<()> {
             "corrected" => WindLpfMode::CorrectedOnePole,
             _ => WindLpfMode::SteepButterworth,
         };
+        // T3-c §9: same plain-string-field pattern as `wind_lpf_mode`
+        // above. Anything other than the two Schroeder tokens falls
+        // back to `Off`, matching `IceConfig::i4_na()`'s default.
+        let harmonic_phase_mode = match args.harmonic_phase.as_str() {
+            "schroeder-pos" => HarmonicPhaseMode::SchroederPos,
+            "schroeder-neg" => HarmonicPhaseMode::SchroederNeg,
+            _ => HarmonicPhaseMode::Off,
+        };
         let noise_mode_lfn = args.noise_mode.as_str() != "white";
         match AudioBridge::start(
             args.idle_rpm,
@@ -689,6 +735,9 @@ async fn main() -> Result<()> {
             args.pulse_floor,
             args.pulse_floor_max,
             args.pulse_beta_rough_scale,
+            harmonic_phase_mode,
+            args.pulse_burst_mix,
+            args.injector_click_mix,
             args.cabin_wet,
         ) {
             Ok(bridge) => {
@@ -718,6 +767,9 @@ async fn main() -> Result<()> {
                     pulse_floor = args.pulse_floor,
                     pulse_floor_max = args.pulse_floor_max,
                     pulse_beta_rough_scale = args.pulse_beta_rough_scale,
+                    harmonic_phase = %args.harmonic_phase,
+                    pulse_burst_mix = ?args.pulse_burst_mix,
+                    injector_click_mix = ?args.injector_click_mix,
                     cabin_wet = args.cabin_wet,
                     "audio engine started"
                 );

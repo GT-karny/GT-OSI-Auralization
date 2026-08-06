@@ -18,6 +18,34 @@ pub enum PowertrainKind {
     Ice4Stroke,
 }
 
+/// T3-c (`docs/investigations/engine-order-am-roughness-t3.md` §9):
+/// per-harmonic phase offsets θ_k applied to the legacy sine stack.
+///
+/// The legacy stack is a *sine-phase* harmonic complex — every order
+/// crosses zero together at the firing phase, which makes the sum a
+/// band-limited pulse train regardless of what the pressure-release
+/// envelope does on top (§8.3). Schroeder (1970) phases keep the
+/// magnitude spectrum identical while flattening the temporal
+/// envelope.
+///
+/// Both signs must be measured: the physical waveform is flat either
+/// way, but cochlear phase curvature is negative, so the positive
+/// Schroeder complex re-acquires a strongly modulated envelope in the
+/// internal representation (Hall et al., JASA 2016) — see §9.4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarmonicPhaseMode {
+    /// Legacy sine-phase stack — `sin(k·φ_mod)`, no offset. Default.
+    Off,
+    /// Positive Schroeder phase (`C = +1.0` in §9.3). Physically flat
+    /// envelope; §9.4's prediction is that this one stays rough in the
+    /// cochlear internal representation.
+    SchroederPos,
+    /// Negative Schroeder phase (`C = -1.0` in §9.3). Physically flat
+    /// envelope; §9.4's prediction is that this is the sign that
+    /// actually lowers roughness.
+    SchroederNeg,
+}
+
 /// Static configuration for an ICE powertrain preset.
 #[derive(Debug, Clone)]
 pub struct IceConfig {
@@ -241,6 +269,25 @@ pub struct IceConfig {
     /// overlap more, filling in the AM trough physically rather than
     /// by an additive floor.
     pub pulse_beta_rough_scale: f32,
+
+    // ---- T3-c §9: Schroeder-phase harmonic decorrelation ----
+    // §8 measured that §6.1/§6.2 (envelope floor / β-softening) cannot
+    // lower roughness because the modulation lives in the *carrier's*
+    // phase structure, not the envelope: `Σₖ aₖ·qᵏ·sin(k·φ_mod)` sums
+    // harmonics that are all phase-locked to the same firing phase φ,
+    // which is itself an impulsive, band-limited pulse train
+    // regardless of how flat the gating envelope is made. §9 attacks
+    // the phase structure directly instead: replacing `sin(k·φ_mod)`
+    // with `sin(k·φ_mod + θ_k)` for a Schroeder-phase θ_k leaves the
+    // magnitude spectrum (and therefore tonal balance / sharpness)
+    // untouched while flattening the temporal envelope. See
+    // `docs/investigations/engine-order-am-roughness-t3.md` §9.3 for
+    // the generalized (non-equal-amplitude) formula.
+    /// Master A/B selector for the T3-c Schroeder-phase treatment.
+    /// `Off` (default) reproduces the pre-T3-c sine-phase stack
+    /// bit-for-bit. See [`HarmonicPhaseMode`] for the two signs and
+    /// why both must be measured.
+    pub harmonic_phase_mode: HarmonicPhaseMode,
 
     // ---- Phase 5: exhaust processing chain ----
     /// Fundamental of the feedback-comb exhaust model (Hz). This sets
@@ -698,6 +745,12 @@ impl IceConfig {
             pulse_floor_hi_full_hz: 110.0,
             pulse_floor_hi_end_hz: 150.0,
             pulse_beta_rough_scale: 0.6,
+            // T3-c §9: off by default. `use_roughness_pulse_floor`
+            // above was refuted by measurement (§8); Schroeder phase
+            // is the follow-up mechanism (§9) and ships disabled
+            // until its own A/B measurement picks a sign — see
+            // `docs/investigations/engine-order-am-roughness-t3.md`.
+            harmonic_phase_mode: HarmonicPhaseMode::Off,
             // Phase 7d (displacement-perception fix): lowered from
             // 117 Hz to 50 Hz. A 117 Hz fundamental implies a pipe
             // of ~1.5 m length at ~350 m/s, which is a motorcycle

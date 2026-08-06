@@ -55,7 +55,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use cabin::{CabinConfig, CabinFilter};
 use clap::{Parser, ValueEnum};
-use powertrain::{IceAdditiveSynth, IceConfig, StereoPeakLimiter, DEFAULT_LIMITER_ATTACK_S};
+use powertrain::{
+    HarmonicPhaseMode, IceAdditiveSynth, IceConfig, StereoPeakLimiter, DEFAULT_LIMITER_ATTACK_S,
+};
 use psychoacoustics::calibration::{
     a_weighted_dbfs, full_scale_db_spl_for, full_scale_to_pascals, FULL_SCALE_DB_SPL,
     REFERENCE_CONDITION_DB_A,
@@ -97,6 +99,39 @@ impl WindLpfModeArg {
             WindLpfModeArg::Legacy => "legacy",
             WindLpfModeArg::Corrected => "corrected",
             WindLpfModeArg::Steep => "steep",
+        }
+    }
+}
+
+/// T3-c (`docs/investigations/engine-order-am-roughness-t3.md` §9)
+/// CLI mirror of `powertrain::HarmonicPhaseMode`. `off` reproduces the
+/// pre-T3-c sine-phase harmonic stack bit-for-bit; the two Schroeder
+/// signs are physically flat but differ in the cochlear internal
+/// representation (§9.4), so both must be A/B'd.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HarmonicPhaseArg {
+    Off,
+    SchroederPos,
+    SchroederNeg,
+}
+
+impl From<HarmonicPhaseArg> for HarmonicPhaseMode {
+    fn from(v: HarmonicPhaseArg) -> Self {
+        match v {
+            HarmonicPhaseArg::Off => HarmonicPhaseMode::Off,
+            HarmonicPhaseArg::SchroederPos => HarmonicPhaseMode::SchroederPos,
+            HarmonicPhaseArg::SchroederNeg => HarmonicPhaseMode::SchroederNeg,
+        }
+    }
+}
+
+impl HarmonicPhaseArg {
+    /// Short filename/manifest token.
+    fn as_str(self) -> &'static str {
+        match self {
+            HarmonicPhaseArg::Off => "off",
+            HarmonicPhaseArg::SchroederPos => "schroeder-pos",
+            HarmonicPhaseArg::SchroederNeg => "schroeder-neg",
         }
     }
 }
@@ -353,6 +388,46 @@ struct Args {
     /// Used by `engine` and `mix`.
     #[arg(long, default_value_t = 0.6)]
     pulse_beta_rough_scale: f32,
+
+    /// T3-c (`docs/investigations/engine-order-am-roughness-t3.md`
+    /// §9) A/B: Schroeder-phase treatment of the harmonic stack.
+    /// `off` (default) reproduces the pre-T3-c sine-phase stack
+    /// bit-for-bit. Both `schroeder-pos` and `schroeder-neg` are
+    /// physically flat-envelope but differ in the cochlear internal
+    /// representation per Hall et al. (JASA 2016) — see §9.4; measure
+    /// both rather than assuming the sign that theory favors. Used by
+    /// `engine` and `mix`.
+    #[arg(long, value_enum, default_value_t = HarmonicPhaseArg::Off)]
+    harmonic_phase: HarmonicPhaseArg,
+
+    /// §9.5: overrides `IceConfig::pulse_burst_mix`. Flattening the
+    /// harmonic stack's own impulsiveness (via `--harmonic-phase`)
+    /// means the "burst" transient voices need to carry more of the
+    /// crest-factor budget to compensate — §9.5's "move impulsiveness
+    /// to the transient voices". `None` (default) leaves the preset's
+    /// own value untouched, so this A/B's without a rebuild. Used by
+    /// `engine` and `mix`.
+    #[arg(long)]
+    pulse_burst_mix: Option<f32>,
+
+    /// §9.5: overrides `IceConfig::injector_click_mix`. Same
+    /// rationale as `--pulse-burst-mix`. Used by `engine` and `mix`.
+    #[arg(long)]
+    injector_click_mix: Option<f32>,
+
+    /// T3-c MEASUREMENT-ONLY control, not exposed on the runtime
+    /// binary (`main.rs`) or `crest_sweep`. Multiplies every element
+    /// of `ice_cfg.harmonic_amplitudes` by this scale before the
+    /// synth is constructed, when the value is not `1.0`. Exists to
+    /// separate "Schroeder phase flattened the carrier" from "the
+    /// carrier just got quieter relative to the (unmodulated) noise
+    /// voices" — i.e. to check whether a plain level cut on the `off`
+    /// leg can reproduce the roughness drop `--harmonic-phase
+    /// schroeder-pos` produces, which would mean the measured
+    /// roughness win is a level artefact rather than a genuine phase
+    /// effect. Used by `engine` and `mix`.
+    #[arg(long, default_value_t = 1.0)]
+    harmonic_level_scale: f32,
 }
 
 fn wheel_positions() -> [SourcePosition; 4] {
@@ -442,6 +517,10 @@ fn synthesize(
     pulse_floor: bool,
     pulse_floor_max: f32,
     pulse_beta_rough_scale: f32,
+    harmonic_phase_mode: HarmonicPhaseMode,
+    pulse_burst_mix: Option<f32>,
+    injector_click_mix: Option<f32>,
+    harmonic_level_scale: f32,
 ) -> Vec<(f32, f32)> {
     let mut ice_cfg = IceConfig::i4_na();
     ice_cfg.waveshaper_oversample_4x = waveshaper_oversample_4x;
@@ -458,6 +537,28 @@ fn synthesize(
     }
     ice_cfg.pulse_floor_max = pulse_floor_max.clamp(0.0, 1.0);
     ice_cfg.pulse_beta_rough_scale = pulse_beta_rough_scale.clamp(0.05, 1.0);
+    // T3-c §9: Schroeder-phase A/B, off by default (matches
+    // `IceConfig::i4_na()`). §9.5's compensating transient-mix
+    // overrides only take effect when explicitly passed.
+    ice_cfg.harmonic_phase_mode = harmonic_phase_mode;
+    if let Some(v) = pulse_burst_mix {
+        ice_cfg.pulse_burst_mix = v;
+    }
+    if let Some(v) = injector_click_mix {
+        ice_cfg.injector_click_mix = v;
+    }
+    // T3-c measurement-only control: NOT threaded through `main.rs` or
+    // `crest_sweep` on purpose (see the CLI flag's doc comment). Scales
+    // every harmonic_amplitudes element uniformly so the "off" leg can
+    // be attenuated to match what `--harmonic-phase schroeder-pos`
+    // does to the harmonic stack's output level, isolating whether a
+    // roughness drop is a genuine phase effect or just a level
+    // artefact relative to the (unmodulated) noise voices.
+    if (harmonic_level_scale - 1.0).abs() > f32::EPSILON {
+        for a in ice_cfg.harmonic_amplitudes.iter_mut() {
+            *a *= harmonic_level_scale;
+        }
+    }
     if combustion_direct {
         ice_cfg.use_combustion_sim = true;
         ice_cfg.combustion_config = Some(combustion::EngineConfig::i4_2l_na());
@@ -677,8 +778,34 @@ fn wav_stem(args: &Args) -> String {
         String::new()
     };
 
+    // T3-c §9 tokens (opt-in): `--harmonic-phase off` (the default)
+    // must reproduce today's stem exactly — no token at all — so
+    // every recorded measurement stays reproducible without passing
+    // these flags. `--pulse-burst-mix`/`--injector-click-mix` are
+    // `Option<f32>`, so "unset" (`None`) is already their default and
+    // needs no comparison against the preset's own value.
+    let harmonic_phase = match args.harmonic_phase {
+        HarmonicPhaseArg::Off => String::new(),
+        other => format!("_hp-{}", other.as_str()),
+    };
+    let pulse_burst_mix = args
+        .pulse_burst_mix
+        .map(|v| format!("_pbmix{}", num(v, 3)))
+        .unwrap_or_default();
+    let injector_click_mix = args
+        .injector_click_mix
+        .map(|v| format!("_icmix{}", num(v, 3)))
+        .unwrap_or_default();
+    // T3-c measurement-only control: token absent at the default 1.0
+    // (no filename churn), present otherwise.
+    let harmonic_level_scale = if (args.harmonic_level_scale - 1.0).abs() > f32::EPSILON {
+        format!("_hlscale{}", num(args.harmonic_level_scale, 3))
+    } else {
+        String::new()
+    };
+
     format!(
-        "{label}src-{src}_rpm{rpm}_load{load}_spd{spd}_lpf-{lpf}_os4x{os}_comb{comb}_lim-{lim}_noise-{noise}_dec{dec}_tv{tv}_subdb{subdb}{cabin}{pulse_floor}_sr{sr}_t{secs}",
+        "{label}src-{src}_rpm{rpm}_load{load}_spd{spd}_lpf-{lpf}_os4x{os}_comb{comb}_lim-{lim}_noise-{noise}_dec{dec}_tv{tv}_subdb{subdb}{cabin}{pulse_floor}{harmonic_phase}{pulse_burst_mix}{injector_click_mix}{harmonic_level_scale}_sr{sr}_t{secs}",
         src = args.source.as_str(),
         rpm = num(args.rpm, 0),
         load = num(args.load, 2),
@@ -760,6 +887,17 @@ fn write_manifest(
     } else {
         "null".to_string()
     };
+    // T3-c §9: `--pulse-burst-mix`/`--injector-click-mix` are
+    // `Option<f32>`, so emit JSON `null` when unset rather than a
+    // sentinel float — same pattern as `dbfs_json` above.
+    let pulse_burst_mix_json = args
+        .pulse_burst_mix
+        .map(|v| format!("{v}"))
+        .unwrap_or_else(|| "null".to_string());
+    let injector_click_mix_json = args
+        .injector_click_mix
+        .map(|v| format!("{v}"))
+        .unwrap_or_else(|| "null".to_string());
     write!(
         f,
         concat!(
@@ -787,6 +925,10 @@ fn write_manifest(
             "  \"pulse_floor\": {pulse_floor},\n",
             "  \"pulse_floor_max\": {pulse_floor_max},\n",
             "  \"pulse_beta_rough_scale\": {pulse_beta_rough_scale},\n",
+            "  \"harmonic_phase\": \"{harmonic_phase}\",\n",
+            "  \"pulse_burst_mix\": {pulse_burst_mix_json},\n",
+            "  \"injector_click_mix\": {injector_click_mix_json},\n",
+            "  \"harmonic_level_scale\": {harmonic_level_scale},\n",
             "  \"interaural_coherence\": {ic:.6},\n",
             "  \"full_scale_db_spl\": {fs_db},\n",
             "  \"reference_condition_db_a\": {ref_dba},\n",
@@ -832,6 +974,10 @@ fn write_manifest(
         pulse_floor = args.pulse_floor,
         pulse_floor_max = args.pulse_floor_max,
         pulse_beta_rough_scale = args.pulse_beta_rough_scale,
+        harmonic_phase = args.harmonic_phase.as_str(),
+        pulse_burst_mix_json = pulse_burst_mix_json,
+        injector_click_mix_json = injector_click_mix_json,
+        harmonic_level_scale = args.harmonic_level_scale,
         ic = interaural_coherence,
         fs_db = FULL_SCALE_DB_SPL,
         ref_dba = REFERENCE_CONDITION_DB_A,
@@ -876,6 +1022,10 @@ fn main() -> Result<()> {
         pulse_floor = args.pulse_floor,
         pulse_floor_max = args.pulse_floor_max,
         pulse_beta_rough_scale = args.pulse_beta_rough_scale,
+        harmonic_phase = args.harmonic_phase.as_str(),
+        pulse_burst_mix = ?args.pulse_burst_mix,
+        injector_click_mix = ?args.injector_click_mix,
+        harmonic_level_scale = args.harmonic_level_scale,
         "synthesizing steady-state buffer"
     );
 
@@ -920,6 +1070,10 @@ fn main() -> Result<()> {
         args.pulse_floor,
         args.pulse_floor_max,
         args.pulse_beta_rough_scale,
+        args.harmonic_phase.into(),
+        args.pulse_burst_mix,
+        args.injector_click_mix,
+        args.harmonic_level_scale,
     );
     let synth_elapsed = synth_start.elapsed();
     let mono = mono_sum(&frames);

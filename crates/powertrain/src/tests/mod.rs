@@ -6,7 +6,7 @@
 
 pub(super) use std::f32::consts::TAU;
 
-pub(super) use crate::config::{IceConfig, MAX_CYLINDERS};
+pub(super) use crate::config::{HarmonicPhaseMode, IceConfig, MAX_CYLINDERS};
 pub(super) use crate::dsp::{
     asymmetric_tanh, AttackReleaseEnv, Biquad, Oversampler4x, PinkNoise, XorShift32,
 };
@@ -107,6 +107,7 @@ mod base;
 mod crest_factor;
 mod dfco;
 mod exhaust_body;
+mod harmonic_phase;
 mod limiter;
 mod modal;
 mod noise_voices;
