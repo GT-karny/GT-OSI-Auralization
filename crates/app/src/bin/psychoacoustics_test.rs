@@ -226,6 +226,18 @@ struct Args {
     #[arg(long, default_value_t = false)]
     combustion: bool,
 
+    /// Engine preset for the combustion simulation (only meaningful
+    /// with `--combustion`). Mirrors `main.rs --engine` exactly:
+    ///   "i4"    — Generic 2.0L I4 NA (default; reproduces every
+    ///             pre-existing `--combustion` measurement, which
+    ///             hardcoded `EngineConfig::i4_2l_na()`)
+    ///   "b18c5" — Honda B18C5 VTEC 1.8L I4 (the standard
+    ///             configuration — see CLAUDE.md and
+    ///             `docs/investigations/combustion-path-audit.md`)
+    ///   "m52"   — BMW M52B28 2.8L I6
+    #[arg(long, default_value = "i4")]
+    engine: String,
+
     /// W3 A/B: revert the master bus limiter (applied to the final L/R
     /// sum, matching `app::main`) to its pre-W3 behavior — 0-sample
     /// attack, L/R fully independent. Default (unset) uses the W3
@@ -506,6 +518,7 @@ fn synthesize(
     wind_lpf_mode: WindLpfMode,
     waveshaper_oversample_4x: bool,
     combustion_direct: bool,
+    engine_preset: &str,
     limiter_legacy: bool,
     noise_mode_lfn: bool,
     decorrelate_noise: bool,
@@ -561,7 +574,30 @@ fn synthesize(
     }
     if combustion_direct {
         ice_cfg.use_combustion_sim = true;
-        ice_cfg.combustion_config = Some(combustion::EngineConfig::i4_2l_na());
+        // Same alias table as `main.rs`'s `--engine` resolution, so a
+        // condition measured here is the condition the runtime binary
+        // actually plays. Unknown names fall back to i4_2l_na(), which
+        // is also what every pre-`--engine` measurement used.
+        let engine_cfg = match engine_preset {
+            "b18c5" | "vtec" | "honda" => combustion::EngineConfig::b18c5_vtec(),
+            "m52" | "m52b28" | "bmw" => combustion::EngineConfig::m52b28(),
+            _ => combustion::EngineConfig::i4_2l_na(),
+        };
+        // Audit fix: mirror `main.rs:446`'s `cylinders`/`redline_rpm`
+        // sync from the selected `EngineConfig`, which this harness had
+        // been missing. Without it, `ice_cfg.redline_rpm` stayed at
+        // `IceConfig::i4_na()`'s default 7000.0 regardless of
+        // `--engine`, so `tick()`'s `rpm.clamp(0.0, self.cfg.redline_rpm)`
+        // (`synth.rs:787`) silently froze every b18c5 (redline 8400)
+        // measurement requesting rpm > 7000 at the 7000 rpm sample —
+        // confirmed by `--rpm 7500` and `--rpm 8000` producing
+        // bit-identical output before this fix. `i4_2l_na()`'s redline
+        // (7000.0) and cylinder count (4) already match
+        // `IceConfig::i4_na()`'s defaults, so `--engine i4` (the
+        // default) measurements are unaffected by this sync.
+        ice_cfg.cylinders = engine_cfg.n_cylinders;
+        ice_cfg.redline_rpm = engine_cfg.redline_rpm as f32;
+        ice_cfg.combustion_config = Some(engine_cfg);
     }
     let mut ice_synth = IceAdditiveSynth::new(ice_cfg, sr);
 
@@ -788,6 +824,15 @@ fn wav_stem(args: &Args) -> String {
         HarmonicPhaseArg::Off => String::new(),
         other => format!("_hp-{}", other.as_str()),
     };
+    // `--engine` token: absent for the default "i4" (so every
+    // pre-`--engine` recorded stem is unchanged), present otherwise.
+    // Only meaningful with `--combustion`, but emitted whenever
+    // non-default so a mis-invocation is visible in the filename.
+    let engine = if args.engine == "i4" {
+        String::new()
+    } else {
+        format!("_eng-{}", args.engine)
+    };
     let pulse_burst_mix = args
         .pulse_burst_mix
         .map(|v| format!("_pbmix{}", num(v, 3)))
@@ -805,7 +850,7 @@ fn wav_stem(args: &Args) -> String {
     };
 
     format!(
-        "{label}src-{src}_rpm{rpm}_load{load}_spd{spd}_lpf-{lpf}_os4x{os}_comb{comb}_lim-{lim}_noise-{noise}_dec{dec}_tv{tv}_subdb{subdb}{cabin}{pulse_floor}{harmonic_phase}{pulse_burst_mix}{injector_click_mix}{harmonic_level_scale}_sr{sr}_t{secs}",
+        "{label}src-{src}_rpm{rpm}_load{load}_spd{spd}_lpf-{lpf}_os4x{os}_comb{comb}{engine}_lim-{lim}_noise-{noise}_dec{dec}_tv{tv}_subdb{subdb}{cabin}{pulse_floor}{harmonic_phase}{pulse_burst_mix}{injector_click_mix}{harmonic_level_scale}_sr{sr}_t{secs}",
         src = args.source.as_str(),
         rpm = num(args.rpm, 0),
         load = num(args.load, 2),
@@ -813,6 +858,7 @@ fn wav_stem(args: &Args) -> String {
         lpf = args.wind_lpf_mode.as_str(),
         os = u8::from(args.waveshaper_oversample_4x),
         comb = u8::from(args.combustion),
+        engine = engine,
         lim = if args.limiter_legacy { "legacy" } else { "w3" },
         noise = if args.noise_mode.as_str() == "white" {
             "white"
@@ -914,6 +960,7 @@ fn write_manifest(
             "  \"wind_lpf_mode\": \"{lpf}\",\n",
             "  \"waveshaper_oversample_4x\": {os},\n",
             "  \"combustion\": {comb},\n",
+            "  \"engine\": \"{engine}\",\n",
             "  \"limiter_legacy\": {lim},\n",
             "  \"noise_mode\": \"{noise}\",\n",
             "  \"decorrelator_enabled\": {dec},\n",
@@ -959,6 +1006,7 @@ fn write_manifest(
         lpf = args.wind_lpf_mode.as_str(),
         os = args.waveshaper_oversample_4x,
         comb = args.combustion,
+        engine = args.engine,
         lim = args.limiter_legacy,
         noise = if args.noise_mode.as_str() == "white" {
             "white"
@@ -1014,6 +1062,8 @@ fn main() -> Result<()> {
         speed = args.speed,
         wind_lpf_mode = ?args.wind_lpf_mode,
         waveshaper_oversample_4x = args.waveshaper_oversample_4x,
+        combustion = args.combustion,
+        engine = %args.engine,
         limiter_legacy = args.limiter_legacy,
         noise_mode = %args.noise_mode,
         decorrelator_enabled = !args.no_decorrelator,
@@ -1059,6 +1109,7 @@ fn main() -> Result<()> {
         args.wind_lpf_mode.into(),
         args.waveshaper_oversample_4x,
         args.combustion,
+        args.engine.as_str(),
         args.limiter_legacy,
         noise_mode_lfn,
         decorrelate_noise,

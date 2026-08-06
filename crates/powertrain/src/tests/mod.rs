@@ -104,6 +104,7 @@ pub(super) fn goertzel(x: &[f32], f: f32, sr: f32) -> f32 {
 }
 
 mod base;
+mod combustion_path;
 mod crest_factor;
 mod dfco;
 mod exhaust_body;
