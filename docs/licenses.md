@@ -82,8 +82,10 @@ allow = [
 **MPL-2.0 の性質 — ファイル単位の weak copyleft**:
 - リンク・使用・商用配布 OK（LGPL と違い、静的リンク制限もなし）
 - **MPL ファイルを変更した場合、その変更後のファイル自身は MPL のまま**公開する必要がある（「ファイル単位」なので、プロジェクト全体には伝播しない）
-- 本プロジェクトでは `third_party/osi/osi3/*.proto` の **import 先に `osi3/` プレフィックスを付ける変更** を加えている（内容は機械的なリネーム）。このため、変更されたファイルは MPL 下に置かれる
-- 元ファイルの MPL-2.0 ライセンス表示は維持されており、変更そのものはソースとして配布物に含まれる予定なので、MPL-2.0 の義務を満たしている
+- vendoring しているのは `third_party/osi/osi3/*.proto`、すなわち upstream の **`setup.py` が生成するパッケージレイアウト**である。upstream は `.proto` をリポジトリ直下に置き、ビルド時に `import "osi_` → `import "osi3/osi_` と書き換えながら `osi3/` へコピーする（`third_party/osi/setup.py` の `ProtobufGenerator.generate()`）。upstream の `.gitignore` が `osi3/` を除外しているのはこのためで、当該ディレクトリは upstream 視点ではビルド出力にあたる
+- したがって import プレフィックスは**本プロジェクトによる改変ではなく upstream 由来の生成結果**。`osi_version.proto` も同様に `osi_version.proto.in` からバージョン番号を埋めて生成されたもの
+- いずれにせよ MPL-2.0 の義務は変わらない: これらは MPL 下の Covered Software であり、元ファイルのライセンス表示を維持したままソースとして配布物に含める
+- なお本リポジトリの vendored コピーは **`osi3/*.proto` と付随ファイルのみ**で、upstream 直下の `.proto` ソースおよび `doc/`（約16 MB のドキュメント・画像）は含めていない
 
 **商用配布するときの実務**:
 - バイナリ配布物と共に、vendored OSI ソース（= `third_party/osi/` 全体）を提供できる状態にしておけば OK。
@@ -131,3 +133,4 @@ allow = [
 | 日付 | 変更 |
 |---|---|
 | 2026-04-13 | 初版。Phase 0〜7 までの依存を監査。HUTUBS を Phase 8b 取り込み候補として記載 |
+| 2026-08-06 | 公開前監査。§3.1 の「import プレフィックスは本プロジェクトの改変」という記述を訂正（upstream `setup.py` の生成結果）。`third_party/osi/doc/` を vendored 対象から除外 |
